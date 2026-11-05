@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Data: everything under data/ is rebuilt by `uv run prepare-data`, except its README
+data/*
+!data/README.md
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
