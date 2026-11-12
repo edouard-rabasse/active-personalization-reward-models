@@ -1,0 +1,316 @@
+"""Frozen ``multilingual-e5-large`` embeddings of every (prompt, response) candidate.
+
+    from activepref.embeddings import load_embeddings
+    E = load_embeddings(comps["comparison_id"])  # (n, 4, 1024) float32, NaN where a candidate is missing
+
+``uv run embed`` computes them once for all 233k comparisons (every language, so R2 reuses them).
+
+Input text, one per candidate: ``"query: " + prompt + " " + response``.
+
+- ``prompt`` is the current turn's message only, without the earlier turns: their chosen responses
+  would reveal answers the replay has not asked for yet.
+- ``query:`` is the prefix the model card recommends when the embeddings are used as features.
+- A single space joins the two fields, as in E5's own evaluation code for multi-field inputs
+  (microsoft/unilm, ``e5/mteb_beir_eval.py``). The XLM-R tokenizer drops newlines, so ``"\\n\\n"``
+  would not mark the boundary anyway.
+- Texts longer than 512 tokens are cut on the right, i.e. at the end of the response (2.2% of the
+  English candidates). ``load_token_counts`` gives the untruncated lengths.
+
+Pooling follows the model card: mean over non-padding tokens (special tokens included), then L2
+normalization, both in float32. Embeddings are stored as float16.
+
+Resuming: candidates are encoded longest first, in shards written atomically. An interrupted run picks
+up at the first missing shard.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from activepref.data import PROCESSING_VERSION, RESPONSE_COLS, REVISION, load_comparisons, processed_dir
+
+MODEL = "intfloat/multilingual-e5-large"
+MODEL_REVISION = "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3"
+PREFIX = "query: "
+MAX_LENGTH = 512
+DIM = 1024
+N_CANDIDATES = len(RESPONSE_COLS)
+# Bump whenever the text format, the pooling or the storage changes, so stale caches get rebuilt.
+EMBEDDING_VERSION = 1
+
+Encoder = Callable[[list[str]], np.ndarray]  # texts -> (len(texts), DIM) array
+
+
+def embeddings_dir() -> Path:
+    """Cache dir, inside the data cache so that it is tied to the data revision as well."""
+    return processed_dir() / f"e5-{MODEL_REVISION[:8]}-v{EMBEDDING_VERSION}"
+
+
+# --------------------------------------------------------------------------------------------------
+# Texts and token counts
+# --------------------------------------------------------------------------------------------------
+
+
+def candidate_texts(comps: pd.DataFrame) -> pd.DataFrame:
+    """One row per non-empty candidate, sorted by (``row``, ``cand``).
+
+    Columns: ``row`` (position in ``comps``), ``cand`` (0-3, index into ``response_a..d``), ``text``.
+    """
+    prompt = comps["prompt"].fillna("").to_numpy(dtype=object)
+    parts = []
+    for j, col in enumerate(RESPONSE_COLS):
+        rows = np.flatnonzero(comps[col].notna().to_numpy())
+        responses = comps[col].to_numpy(dtype=object)[rows]
+        text = [f"{PREFIX}{p} {r}" for p, r in zip(prompt[rows], responses, strict=True)]
+        parts.append(pd.DataFrame({"row": rows, "cand": j, "text": text}))
+    out = pd.concat(parts, ignore_index=True).sort_values(["row", "cand"], ignore_index=True)
+    out["cand"] = out["cand"].astype("int8")
+    return out
+
+
+def token_counts(tokenizer, texts: Sequence[str], chunk: int = 20_000) -> np.ndarray:
+    """Untruncated number of tokens of each text, special tokens included."""
+    counts = [
+        [len(ids) for ids in tokenizer(list(texts[i : i + chunk]))["input_ids"]]
+        for i in range(0, len(texts), chunk)
+    ]
+    return np.concatenate(counts).astype(np.int32) if counts else np.zeros(0, np.int32)
+
+
+# --------------------------------------------------------------------------------------------------
+# Encoder
+# --------------------------------------------------------------------------------------------------
+
+
+class E5Encoder:
+    """``multilingual-e5-large`` at the pinned revision: texts -> L2-normalized float16 embeddings."""
+
+    def __init__(self, device: str | None = None):
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        self.torch = torch
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
+        self.tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION)
+        self.model = AutoModel.from_pretrained(MODEL, revision=MODEL_REVISION, dtype=dtype)
+        self.model.to(self.device).eval()
+
+    def __call__(self, texts: list[str]) -> np.ndarray:
+        torch = self.torch
+        batch = self.tokenizer(
+            texts, truncation=True, max_length=MAX_LENGTH, padding=True, return_tensors="pt"
+        ).to(self.device)
+        with torch.inference_mode():
+            hidden = self.model(**batch).last_hidden_state.float()
+        mask = batch["attention_mask"].unsqueeze(-1).float()
+        pooled = (hidden * mask).sum(1) / mask.sum(1)
+        pooled = torch.nn.functional.normalize(pooled, dim=-1)
+        return pooled.cpu().numpy().astype(np.float16)
+
+
+# --------------------------------------------------------------------------------------------------
+# Build the cache
+# --------------------------------------------------------------------------------------------------
+
+
+def _batches(lengths: np.ndarray, batch_tokens: int) -> list[slice]:
+    """Consecutive slices of length-sorted (descending) texts, each about ``batch_tokens`` padded tokens."""
+    out, i = [], 0
+    while i < len(lengths):
+        size = max(1, batch_tokens // int(min(lengths[i], MAX_LENGTH)))
+        out.append(slice(i, i + size))
+        i += size
+    return out
+
+
+def _save_atomic(path: Path, array: np.ndarray) -> None:
+    tmp = path.with_suffix(".tmp.npy")
+    np.save(tmp, array)
+    os.replace(tmp, path)
+
+
+def build(
+    comps: pd.DataFrame,
+    out_dir: Path,
+    encode: Encoder,
+    counts: np.ndarray,
+    shard_size: int = 32_768,
+    batch_tokens: int = 65_536,
+    log: Callable[[str], None] = print,
+) -> None:
+    """Encode every candidate of ``comps`` and write the cache to ``out_dir``.
+
+    ``counts`` holds the untruncated token count of each candidate, in the order of
+    ``candidate_texts(comps)``. Writes ``embeddings.npy`` of shape ``(len(comps), 4, DIM)`` with NaN for
+    missing candidates and rows in the order of ``comps``, and ``index.parquet`` with the matching
+    ``comparison_id``. The caller writes ``meta.json``, which marks the cache as complete.
+    """
+    cands = candidate_texts(comps)
+    if len(counts) != len(cands):
+        raise ValueError(f"{len(counts)} token counts for {len(cands)} candidates")
+    order = np.argsort(-counts, kind="stable")  # longest first: an out-of-memory error shows up at once
+    texts = cands["text"].to_numpy()[order]
+    lengths = counts[order]
+
+    shard_dir = out_dir / f"shards-{shard_size}"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    starts = range(0, len(cands), shard_size)
+    t0 = time.time()
+    for k, start in enumerate(starts):
+        path = shard_dir / f"{k:05d}.npy"
+        if path.exists():
+            continue
+        stop = min(start + shard_size, len(cands))
+        sl = _batches(lengths[start:stop], batch_tokens)
+        emb = np.concatenate([encode(list(texts[start:stop][s])) for s in sl])
+        _save_atomic(path, emb)
+        log(f"shard {k + 1}/{len(starts)} done ({time.time() - t0:.0f}s)")
+
+    E = np.lib.format.open_memmap(
+        out_dir / "embeddings.tmp.npy", mode="w+", dtype=np.float16, shape=(len(comps), N_CANDIDATES, DIM)
+    )
+    E[:] = np.nan
+    rows, cand = cands["row"].to_numpy()[order], cands["cand"].to_numpy()[order]
+    for k, start in enumerate(starts):
+        emb = np.load(shard_dir / f"{k:05d}.npy")
+        E[rows[start : start + len(emb)], cand[start : start + len(emb)]] = emb
+    E.flush()
+    del E
+    os.replace(out_dir / "embeddings.tmp.npy", out_dir / "embeddings.npy")
+    comps[["comparison_id"]].to_parquet(out_dir / "index.parquet", index=False)
+    for path in shard_dir.iterdir():
+        path.unlink()
+    shard_dir.rmdir()
+
+
+def prepare_embeddings(
+    out_dir: Path | None = None,
+    limit: int | None = None,
+    shard_size: int = 32_768,
+    batch_tokens: int = 65_536,
+) -> Path:
+    """Compute the cache if ``meta.json`` is missing. Returns the cache dir.
+
+    ``limit`` keeps only the first ``limit`` comparisons (smoke test); use it with a separate
+    ``out_dir``.
+    """
+    out_dir = out_dir or embeddings_dir()
+    if (out_dir / "meta.json").exists():
+        return out_dir
+    if limit is not None and out_dir == embeddings_dir():
+        raise ValueError("a partial run (limit) must not write to the main cache: pass out_dir")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    comps = load_comparisons(columns=["comparison_id", "prompt", *RESPONSE_COLS])
+    if limit is not None:
+        comps = comps.iloc[:limit].reset_index(drop=True)
+
+    encoder = E5Encoder()
+    counts_path = out_dir / "token_counts.parquet"
+    if counts_path.exists():
+        tc = pd.read_parquet(counts_path)
+    else:
+        cands = candidate_texts(comps)
+        prompts = (PREFIX + comps["prompt"].fillna("")).tolist()
+        n_prompt = token_counts(encoder.tokenizer, prompts) - 2  # the bare prompt part, without <s> </s>
+        tc = pd.DataFrame(
+            {
+                "comparison_id": comps["comparison_id"].to_numpy()[cands["row"]],
+                "cand": cands["cand"],
+                "n_tokens": token_counts(encoder.tokenizer, cands["text"].tolist()),
+                "n_prompt_tokens": n_prompt[cands["row"]],
+            }
+        )
+        tc.to_parquet(counts_path, index=False)
+    print(
+        f"{len(comps):,} comparisons, {len(tc):,} candidates, {(tc['n_tokens'] > MAX_LENGTH).mean():.1%} truncated"
+    )
+
+    build(comps, out_dir, encoder, tc["n_tokens"].to_numpy(), shard_size, batch_tokens)
+
+    import torch
+    import transformers
+
+    meta = {
+        "model": MODEL,
+        "model_revision": MODEL_REVISION,
+        "text_format": f"{PREFIX!r} + prompt + ' ' + response (current turn only)",
+        "max_length": MAX_LENGTH,
+        "truncation": "right",
+        "pooling": "mean over attention mask, then L2 (float32)",
+        "storage_dtype": "float16",
+        "embedding_version": EMBEDDING_VERSION,
+        "data_revision": REVISION,
+        "processing_version": PROCESSING_VERSION,
+        "n_comparisons": len(comps),
+        "n_candidates": len(tc),
+        "limit": limit,
+        "device": torch.cuda.get_device_name() if encoder.device.startswith("cuda") else encoder.device,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "seconds": round(time.time() - t0),
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+    return out_dir
+
+
+# --------------------------------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------------------------------
+
+
+def _complete_dir(out_dir: Path | None) -> Path:
+    out_dir = out_dir or embeddings_dir()
+    if not (out_dir / "meta.json").exists():
+        raise FileNotFoundError(f"no complete embedding cache in {out_dir}: run `uv run embed`")
+    return out_dir
+
+
+def load_embeddings(comparison_ids: Sequence[str], out_dir: Path | None = None) -> np.ndarray:
+    """Embeddings of the given comparisons, shape ``(n, 4, DIM)``, float32, in the given order.
+
+    Missing candidates are NaN; build the mask with ``~np.isnan(E[..., 0])``.
+    """
+    out_dir = _complete_dir(out_dir)
+    index = pd.Index(pd.read_parquet(out_dir / "index.parquet")["comparison_id"])
+    pos = index.get_indexer(pd.Index(comparison_ids))
+    if (pos < 0).any():
+        raise KeyError(f"{(pos < 0).sum()} comparison_id(s) not in the embedding cache")
+    E = np.load(out_dir / "embeddings.npy", mmap_mode="r")
+    return E[pos].astype(np.float32)
+
+
+def load_token_counts(out_dir: Path | None = None) -> pd.DataFrame:
+    """One row per candidate: ``comparison_id``, ``cand``, ``n_tokens`` (untruncated, special tokens
+    included) and ``n_prompt_tokens``. A candidate was truncated when ``n_tokens > MAX_LENGTH``."""
+    return pd.read_parquet(_complete_dir(out_dir) / "token_counts.parquet")
+
+
+# --------------------------------------------------------------------------------------------------
+# CLI: `uv run embed`
+# --------------------------------------------------------------------------------------------------
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Embed every candidate with frozen multilingual-e5-large.")
+    parser.add_argument("--out", type=Path, default=None, help="cache dir (default: inside the data cache)")
+    parser.add_argument("--limit", type=int, default=None, help="first N comparisons only (needs --out)")
+    parser.add_argument("--shard-size", type=int, default=32_768)
+    parser.add_argument("--batch-tokens", type=int, default=65_536, help="padded tokens per GPU batch")
+    args = parser.parse_args()
+    out = prepare_embeddings(args.out, args.limit, args.shard_size, args.batch_tokens)
+    print(f"Cache: {out}")
+    print(json.dumps(json.loads((out / "meta.json").read_text()), indent=2))
+
+
+if __name__ == "__main__":
+    main()
