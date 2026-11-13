@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from activepref.adapt import Prior, choice_probs
+from activepref.experiment import UserData
 from activepref.selection import QuestionSet
 
 
@@ -25,6 +26,17 @@ class SyntheticPopulation:
     def questions(self, user: int, rows: slice = slice(None)) -> QuestionSet:
         E = self.E[user, rows]
         return QuestionSet.from_embeddings(np.arange(self.E.shape[1])[rows], E, self.A)
+
+    def user(self, user: int, n_pool: int) -> UserData:
+        """The user's first ``n_pool`` questions as their pool, the rest as their test set."""
+        pool, test = slice(0, n_pool), slice(n_pool, None)
+        return UserData(
+            f"user{user}",
+            self.questions(user, pool),
+            self.chosen[user, pool],
+            self.questions(user, test),
+            self.chosen[user, test],
+        )
 
 
 def make_population(
