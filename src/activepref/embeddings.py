@@ -3,7 +3,9 @@
     from activepref.embeddings import load_embeddings
     E = load_embeddings(comps["comparison_id"])  # (n, 4, 1024) float32, NaN where a candidate is missing
 
-``uv run embed`` computes them once for all 233k comparisons (every language, so R2 reuses them).
+``uv run embed`` computes them once for all 233k comparisons (every language, so R2 reuses them); it
+takes about an hour on a GPU. Without a GPU, the first ``load_embeddings`` call downloads the published
+cache from the Hugging Face Hub at a pinned revision (or run ``uv run embed --download``).
 
 Input text, one per candidate: ``"query: " + prompt + " " + response``.
 
@@ -35,7 +37,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from activepref.data import PROCESSING_VERSION, RESPONSE_COLS, REVISION, load_comparisons, processed_dir
+from activepref.data import (
+    PROCESSING_VERSION,
+    RESPONSE_COLS,
+    REVISION,
+    data_dir,
+    load_comparisons,
+    processed_dir,
+)
 
 MODEL = "intfloat/multilingual-e5-large"
 MODEL_REVISION = "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3"
@@ -45,6 +54,11 @@ DIM = 1024
 N_CANDIDATES = len(RESPONSE_COLS)
 # Bump whenever the text format, the pooling or the storage changes, so stale caches get rebuilt.
 EMBEDDING_VERSION = 1
+
+# Published copy of the cache (CC BY 4.0, like the source dataset). The repo mirrors the layout under
+# data/processed/. Update the revision whenever a new cache version is uploaded.
+HUB_REPO = "edouard-rabasse/community-alignment-e5-embeddings"
+HUB_REVISION: str | None = "3a78b49f00273402a2f24a5bd801241176264438"
 
 Encoder = Callable[[list[str]], np.ndarray]  # texts -> (len(texts), DIM) array
 
@@ -268,7 +282,29 @@ def prepare_embeddings(
 # --------------------------------------------------------------------------------------------------
 
 
+def download_embeddings() -> Path:
+    """Download the published cache into ``embeddings_dir()`` and return it.
+
+    Only the files of the current data and embedding versions are fetched.
+    """
+    if HUB_REVISION is None:
+        raise RuntimeError("no published embedding cache yet: run `uv run embed` on a machine with a GPU")
+    from huggingface_hub import snapshot_download
+
+    root = data_dir() / "processed"
+    rel = embeddings_dir().relative_to(root).as_posix()
+    snapshot_download(
+        HUB_REPO, repo_type="dataset", revision=HUB_REVISION, local_dir=root, allow_patterns=[f"{rel}/*"]
+    )
+    if not (embeddings_dir() / "meta.json").exists():
+        raise FileNotFoundError(f"{HUB_REPO}@{HUB_REVISION} has no {rel}/: the published cache is stale")
+    return embeddings_dir()
+
+
 def _complete_dir(out_dir: Path | None) -> Path:
+    """The cache dir, downloading the published cache if the default one is missing."""
+    if out_dir is None and not (embeddings_dir() / "meta.json").exists():
+        return download_embeddings()
     out_dir = out_dir or embeddings_dir()
     if not (out_dir / "meta.json").exists():
         raise FileNotFoundError(f"no complete embedding cache in {out_dir}: run `uv run embed`")
@@ -306,8 +342,14 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="first N comparisons only (needs --out)")
     parser.add_argument("--shard-size", type=int, default=32_768)
     parser.add_argument("--batch-tokens", type=int, default=65_536, help="padded tokens per GPU batch")
+    parser.add_argument(
+        "--download", action="store_true", help="fetch the published cache from the Hub instead of computing"
+    )
     args = parser.parse_args()
-    out = prepare_embeddings(args.out, args.limit, args.shard_size, args.batch_tokens)
+    if args.download:
+        out = download_embeddings()
+    else:
+        out = prepare_embeddings(args.out, args.limit, args.shard_size, args.batch_tokens)
     print(f"Cache: {out}")
     print(json.dumps(json.loads((out / "meta.json").read_text()), indent=2))
 

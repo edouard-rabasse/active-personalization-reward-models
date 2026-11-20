@@ -121,3 +121,38 @@ def test_load_embeddings_follows_requested_order(comps, tmp_path):
 def test_load_requires_complete_cache(tmp_path):
     with pytest.raises(FileNotFoundError):
         M.load_embeddings(["c1-1"], out_dir=tmp_path)
+
+
+def test_missing_default_cache_is_downloaded(comps, tmp_path, monkeypatch):
+    import shutil
+
+    import huggingface_hub
+
+    _build(comps, tmp_path / "built")
+    monkeypatch.setenv("ACTIVEPREF_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(M, "HUB_REVISION", "abc123")
+    calls = []
+
+    def fake_snapshot(repo_id, repo_type, revision, local_dir, allow_patterns):
+        calls.append((repo_id, revision, allow_patterns))
+        shutil.copytree(tmp_path / "built", M.embeddings_dir())  # what the Hub would write
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+    E = M.load_embeddings(["c1-1"])
+    assert calls == [
+        (
+            M.HUB_REPO,
+            "abc123",
+            [f"{M.embeddings_dir().relative_to(tmp_path / 'data' / 'processed').as_posix()}/*"],
+        )
+    ]
+    assert E.shape == (1, 4, DIM)
+    M.load_embeddings(["c1-1"])
+    assert len(calls) == 1  # cached locally from now on
+
+
+def test_no_published_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACTIVEPREF_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(M, "HUB_REVISION", None)
+    with pytest.raises(RuntimeError):
+        M.load_embeddings(["c1-1"])
