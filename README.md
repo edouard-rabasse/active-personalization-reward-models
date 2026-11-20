@@ -62,6 +62,8 @@ uv run ruff check .
 uv run ruff format .
 ```
 
+CI runs the same checks on every pull request (`.github/workflows/ci.yml`).
+
 ## Data license
 
 Community Alignment is released under CC-BY-4.0. Cite Zhang et al., "Cultivating Pluralism in Algorithmic Monoculture: The Community Alignment Dataset", ICLR 2026.
