@@ -28,6 +28,7 @@ up at the first missing shard.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -61,6 +62,19 @@ HUB_REPO = "edouard-rabasse/community-alignment-e5-embeddings"
 HUB_REVISION: str | None = "3a78b49f00273402a2f24a5bd801241176264438"
 
 Encoder = Callable[[list[str]], np.ndarray]  # texts -> (len(texts), DIM) array
+
+CACHE_FILES = ("embeddings.npy", "index.parquet", "token_counts.parquet", "meta.json")
+TEXT_FORMAT = f"{PREFIX!r} + prompt + ' ' + response (current turn only)"
+# Fields of meta.json that must match the requested build for a finished cache to be reused.
+CHECKED_KEYS = (
+    "model_revision",
+    "text_format",
+    "embedding_version",
+    "data_revision",
+    "processing_version",
+    "limit",
+    "n_comparisons",
+)
 
 
 def embeddings_dir() -> Path:
@@ -152,6 +166,66 @@ def _save_atomic(path: Path, array: np.ndarray) -> None:
     os.replace(tmp, path)
 
 
+def _write_atomic(path: Path, write: Callable[[Path], None]) -> None:
+    tmp = path.with_name(f"{path.stem}.tmp{path.suffix}")
+    write(tmp)
+    os.replace(tmp, path)
+
+
+def _is_complete(out_dir: Path) -> bool:
+    return all((out_dir / f).exists() for f in CACHE_FILES)
+
+
+def build_spec(comps: pd.DataFrame, cands: pd.DataFrame, limit: int | None) -> dict:
+    """What a build depends on, with a fingerprint of the exact ordered inputs."""
+    h = hashlib.sha256()
+    h.update("\x1f".join(comps["comparison_id"]).encode())
+    h.update(np.ascontiguousarray(cands[["row", "cand"]].to_numpy(np.int64)).tobytes())
+    h.update("\x1e".join(cands["text"]).encode())
+    return {
+        "model_revision": MODEL_REVISION,
+        "text_format": TEXT_FORMAT,
+        "embedding_version": EMBEDDING_VERSION,
+        "data_revision": REVISION,
+        "processing_version": PROCESSING_VERSION,
+        "limit": limit,
+        "n_comparisons": len(comps),
+        "fingerprint": h.hexdigest(),
+    }
+
+
+def _claim(out_dir: Path, spec: dict) -> None:
+    """Record the spec of a new build, or check that a partial build in ``out_dir`` has the same one."""
+    path = out_dir / "build_spec.json"
+    if path.exists():
+        old = json.loads(path.read_text())
+        if old != spec:
+            diff = sorted(k for k in spec.keys() | old.keys() if old.get(k) != spec.get(k))
+            raise ValueError(
+                f"{out_dir} holds a partial build with a different configuration ({', '.join(diff)}): "
+                "delete it or use another --out"
+            )
+        return
+    _write_atomic(path, lambda tmp: tmp.write_text(json.dumps(spec, indent=2)))
+
+
+def _check_finished(out_dir: Path, spec: dict) -> None:
+    meta = json.loads((out_dir / "meta.json").read_text())
+    diff = [k for k in CHECKED_KEYS if meta.get(k) != spec[k]]
+    if diff:
+        raise ValueError(
+            f"{out_dir} holds a finished cache built with a different configuration ({', '.join(diff)}): "
+            "delete it or use another --out"
+        )
+
+
+def _remove_shards(out_dir: Path) -> None:
+    for shard_dir in out_dir.glob("shards-*"):
+        for path in shard_dir.iterdir():
+            path.unlink()
+        shard_dir.rmdir()
+
+
 def build(
     comps: pd.DataFrame,
     out_dir: Path,
@@ -166,7 +240,9 @@ def build(
     ``counts`` holds the untruncated token count of each candidate, in the order of
     ``candidate_texts(comps)``. Writes ``embeddings.npy`` of shape ``(len(comps), 4, DIM)`` with NaN for
     missing candidates and rows in the order of ``comps``, and ``index.parquet`` with the matching
-    ``comparison_id``. The caller writes ``meta.json``, which marks the cache as complete.
+    ``comparison_id``. Shards are kept: the caller writes ``meta.json``, which marks the cache as
+    complete, then removes them. Shards are trusted to come from the same inputs, which the caller
+    guarantees with ``build_spec``.
     """
     cands = candidate_texts(comps)
     if len(counts) != len(cands):
@@ -196,14 +272,16 @@ def build(
     rows, cand = cands["row"].to_numpy()[order], cands["cand"].to_numpy()[order]
     for k, start in enumerate(starts):
         emb = np.load(shard_dir / f"{k:05d}.npy")
+        expected = (min(shard_size, len(cands) - start), DIM)
+        if emb.shape != expected:
+            raise ValueError(f"shard {k} has shape {emb.shape}, expected {expected}")
         E[rows[start : start + len(emb)], cand[start : start + len(emb)]] = emb
     E.flush()
     del E
     os.replace(out_dir / "embeddings.tmp.npy", out_dir / "embeddings.npy")
-    comps[["comparison_id"]].to_parquet(out_dir / "index.parquet", index=False)
-    for path in shard_dir.iterdir():
-        path.unlink()
-    shard_dir.rmdir()
+    _write_atomic(
+        out_dir / "index.parquet", lambda tmp: comps[["comparison_id"]].to_parquet(tmp, index=False)
+    )
 
 
 def prepare_embeddings(
@@ -212,28 +290,32 @@ def prepare_embeddings(
     shard_size: int = 32_768,
     batch_tokens: int = 65_536,
 ) -> Path:
-    """Compute the cache if ``meta.json`` is missing. Returns the cache dir.
+    """Compute the cache unless a finished one with the same configuration is there. Returns its dir.
 
     ``limit`` keeps only the first ``limit`` comparisons (smoke test); use it with a separate
-    ``out_dir``.
+    ``out_dir``. An interrupted build resumes only if its inputs and configuration are unchanged;
+    otherwise this raises instead of mixing two builds.
     """
     out_dir = out_dir or embeddings_dir()
-    if (out_dir / "meta.json").exists():
-        return out_dir
     if limit is not None and out_dir == embeddings_dir():
         raise ValueError("a partial run (limit) must not write to the main cache: pass out_dir")
-    out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     comps = load_comparisons(columns=["comparison_id", "prompt", *RESPONSE_COLS])
     if limit is not None:
         comps = comps.iloc[:limit].reset_index(drop=True)
+    cands = candidate_texts(comps)
+    spec = build_spec(comps, cands, limit)
+    if _is_complete(out_dir):
+        _check_finished(out_dir, spec)
+        return out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _claim(out_dir, spec)
 
     encoder = E5Encoder()
     counts_path = out_dir / "token_counts.parquet"
     if counts_path.exists():
         tc = pd.read_parquet(counts_path)
     else:
-        cands = candidate_texts(comps)
         prompts = (PREFIX + comps["prompt"].fillna("")).tolist()
         n_prompt = token_counts(encoder.tokenizer, prompts) - 2  # the bare prompt part, without <s> </s>
         tc = pd.DataFrame(
@@ -244,7 +326,7 @@ def prepare_embeddings(
                 "n_prompt_tokens": n_prompt[cands["row"]],
             }
         )
-        tc.to_parquet(counts_path, index=False)
+        _write_atomic(counts_path, lambda tmp: tc.to_parquet(tmp, index=False))
     print(
         f"{len(comps):,} comparisons, {len(tc):,} candidates, {(tc['n_tokens'] > MAX_LENGTH).mean():.1%} truncated"
     )
@@ -257,7 +339,7 @@ def prepare_embeddings(
     meta = {
         "model": MODEL,
         "model_revision": MODEL_REVISION,
-        "text_format": f"{PREFIX!r} + prompt + ' ' + response (current turn only)",
+        "text_format": TEXT_FORMAT,
         "max_length": MAX_LENGTH,
         "truncation": "right",
         "pooling": "mean over attention mask, then L2 (float32)",
@@ -273,7 +355,9 @@ def prepare_embeddings(
         "transformers": transformers.__version__,
         "seconds": round(time.time() - t0),
     }
-    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+    _write_atomic(out_dir / "meta.json", lambda tmp: tmp.write_text(json.dumps(meta, indent=2)))
+    _remove_shards(out_dir)
+    (out_dir / "build_spec.json").unlink()
     return out_dir
 
 
@@ -293,20 +377,24 @@ def download_embeddings() -> Path:
 
     root = data_dir() / "processed"
     rel = embeddings_dir().relative_to(root).as_posix()
+    # Each file is moved into place only once fully downloaded; an interrupted download leaves some
+    # files missing, so the cache counts as complete only when all of them are there.
     snapshot_download(
         HUB_REPO, repo_type="dataset", revision=HUB_REVISION, local_dir=root, allow_patterns=[f"{rel}/*"]
     )
-    if not (embeddings_dir() / "meta.json").exists():
-        raise FileNotFoundError(f"{HUB_REPO}@{HUB_REVISION} has no {rel}/: the published cache is stale")
+    if not _is_complete(embeddings_dir()):
+        raise FileNotFoundError(
+            f"{HUB_REPO}@{HUB_REVISION} lacks files under {rel}/: the published cache is stale"
+        )
     return embeddings_dir()
 
 
 def _complete_dir(out_dir: Path | None) -> Path:
-    """The cache dir, downloading the published cache if the default one is missing."""
-    if out_dir is None and not (embeddings_dir() / "meta.json").exists():
+    """The cache dir, downloading the published cache if the default one is missing or incomplete."""
+    if out_dir is None and not _is_complete(embeddings_dir()):
         return download_embeddings()
     out_dir = out_dir or embeddings_dir()
-    if not (out_dir / "meta.json").exists():
+    if not _is_complete(out_dir):
         raise FileNotFoundError(f"no complete embedding cache in {out_dir}: run `uv run embed`")
     return out_dir
 
@@ -318,10 +406,12 @@ def load_embeddings(comparison_ids: Sequence[str], out_dir: Path | None = None) 
     """
     out_dir = _complete_dir(out_dir)
     index = pd.Index(pd.read_parquet(out_dir / "index.parquet")["comparison_id"])
+    E = np.load(out_dir / "embeddings.npy", mmap_mode="r")
+    if not index.is_unique or E.shape != (len(index), N_CANDIDATES, DIM) or E.dtype != np.float16:
+        raise ValueError(f"corrupt embedding cache in {out_dir}: delete it and rebuild or re-download")
     pos = index.get_indexer(pd.Index(comparison_ids))
     if (pos < 0).any():
         raise KeyError(f"{(pos < 0).sum()} comparison_id(s) not in the embedding cache")
-    E = np.load(out_dir / "embeddings.npy", mmap_mode="r")
     return E[pos].astype(np.float32)
 
 
