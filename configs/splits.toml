@@ -1,0 +1,17 @@
+# Train / dev / test split of English annotators (see src/activepref/splits.py).
+# Changing anything here changes the split for everyone.
+
+seed = 20261120
+
+# Only comparisons in this language are used.
+lang = "en"
+
+# Fractions of annotators per group. They must add up to 1.
+# The pre-analysis plan says 80 / 20; dev comes out of train (a deviation to report).
+train = 0.7
+dev = 0.1
+test = 0.2
+
+# A dev or test user is eligible when their pool and their test set each have at least this many
+# comparisons.
+min_per_side = 30
