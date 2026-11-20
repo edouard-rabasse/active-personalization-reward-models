@@ -38,6 +38,22 @@ If you haven't run `prepare-data`, the first call to `load_comparisons` runs it 
 
 `load_comparisons` returns one row per comparison: a prompt, four candidate responses (`response_a` to `response_d`), and `chosen`, the index of the one the annotator picked. [data/README.md](data/README.md) describes every column, how the files are built, the main numbers, and the quirks to know before modeling.
 
+## Embeddings
+
+Each candidate is embedded with frozen [`multilingual-e5-large`](https://huggingface.co/intfloat/multilingual-e5-large) on `"query: " + prompt + " " + response` (current turn only). A copy is on [Hugging Face](https://huggingface.co/datasets/edouard-rabasse/community-alignment-e5-embeddings), so no GPU is needed:
+
+```bash
+uv run embed --download   # or `uv run embed` to recompute (~1 h on a GPU)
+```
+
+```python
+from activepref.embeddings import load_embeddings
+
+E = load_embeddings(en["comparison_id"])  # (n, 4, 1024) float32, NaN for missing candidates
+```
+
+If the format changes, bump `EMBEDDING_VERSION`, re-upload and update `HUB_REVISION` in `src/activepref/embeddings.py`.
+
 ## Tests and lint
 
 ```bash
@@ -49,3 +65,5 @@ uv run ruff format .
 ## Data license
 
 Community Alignment is released under CC-BY-4.0. Cite Zhang et al., "Cultivating Pluralism in Algorithmic Monoculture: The Community Alignment Dataset", ICLR 2026.
+
+The embeddings are released under the same license and contain no text. The encoder is MIT-licensed (Wang et al., 2024).
