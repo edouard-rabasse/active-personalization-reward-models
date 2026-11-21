@@ -63,9 +63,9 @@ def _attach(comps: pd.DataFrame) -> Choices:
     n_tokens[ids.get_indexer(tokens["comparison_id"]), tokens["cand"]] = (
         tokens["n_tokens"] - tokens["n_prompt_tokens"]
     )
-    bad = ~(n_tokens >= 0).all(axis=1)  # also catches NaN: a candidate missing from the token counts
+    bad = ~(n_tokens > 0).all(axis=1)  # also catches NaN: a candidate missing from the token counts
     if bad.any():
-        raise ValueError(f"Missing or negative token counts for {ids[bad][:5].tolist()} ...")
+        raise ValueError(f"Missing or non-positive token counts for {ids[bad][:5].tolist()} ...")
     return Choices(
         comparison_id=ids.to_numpy(),
         annotator_id=comps["annotator_id"].to_numpy(),

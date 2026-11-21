@@ -23,6 +23,7 @@ dependencies = [
 prepare-data = "activepref.data:main"
 embed = "activepref.embeddings:main"
 show-splits = "activepref.splits:main"
+fit-shared-model = "activepref.shared_model:main"
 
 [build-system]
 requires = ["uv_build>=0.12.18,<0.13.0"]
