@@ -40,7 +40,7 @@ import torch
 class FitInfo:
     loss: float  # final objective divided by the number of comparisons
     n_iter: int
-    grad_norm: float  # largest gradient entry, each block on its own scale (see _minimize)
+    grad_ratio: float  # largest gradient norm over its tolerance, at most 1 if converged (see _minimize)
     converged: bool
 
 
@@ -88,27 +88,32 @@ def _features(E: np.ndarray, device: str | None) -> tuple[torch.Tensor, float]:
     return torch.from_numpy(X).to(device), 1 / rms
 
 
+def _row_norms(g: torch.Tensor) -> torch.Tensor:
+    """L2 norm of each vector of a gradient: the whole of a 1-d tensor, each row of a 2-d one."""
+    return g.reshape(-1, g.shape[-1]).norm(dim=1)
+
+
 def _minimize(
     params: list[torch.Tensor],
     objective: Callable[[], torch.Tensor],
     max_iter: int,
-    tol: float,
-    weights: list[torch.Tensor | float],
+    blocks: list[tuple[torch.Tensor | float, float]],
+    check_every: int = 50,
 ) -> FitInfo:
     """Full-batch L-BFGS with a strong Wolfe line search on a per-comparison objective.
 
-    ``weights[i]`` scales the gradient of ``params[i]`` for the stopping rule, so that each block
-    is judged on its own scale instead of the gradient diluted over every comparison. For a user's
-    weights it is the number of comparisons divided by that user's comparisons plus ``lam``: the
-    gradient of the user's own objective (their answers and their penalty), per unit of curvature.
+    ``blocks[i] = (weight, tol)`` sets the stopping rule for ``params[i]``: every vector of its
+    gradient (each row of a matrix), times ``weight``, must have an L2 norm below ``tol``. The
+    weight puts each block on its own scale instead of the gradient diluted over every comparison:
+    for a user's weights it is the number of comparisons divided by that user's comparisons plus
+    ``lam``, i.e. the gradient of the user's own objective (their answers and their penalty).
+    L-BFGS runs ``check_every`` iterations at a time until the rule holds, ``max_iter`` iterations
+    are spent, or a whole chunk fails to lower the loss.
     """
-    biggest = max(float(torch.as_tensor(w).max()) for w in weights)
     opt = torch.optim.LBFGS(
         params,
         lr=1.0,
-        max_iter=max_iter,
-        max_eval=2 * max_iter,
-        tolerance_grad=tol / biggest,  # implies the weighted rule below
+        tolerance_grad=0.0,  # the rule below decides
         tolerance_change=1e-14,
         history_size=20,
         line_search_fn="strong_wolfe",
@@ -120,10 +125,24 @@ def _minimize(
         loss.backward()
         return loss
 
-    opt.step(closure)
-    loss = closure()
-    grad = max((p.grad * w).abs().max().item() for p, w in zip(params, weights, strict=True))
-    return FitInfo(loss.item(), opt.state[params[0]]["n_iter"], grad, grad <= tol)
+    def check() -> tuple[float, float]:
+        """The loss, and the largest gradient norm relative to its tolerance (at most 1 if converged)."""
+        loss = closure().item()
+        ratio = max(
+            (_row_norms(p.grad * w) / tol).max().item() for p, (w, tol) in zip(params, blocks, strict=True)
+        )
+        return loss, ratio
+
+    n_iter, (loss, ratio) = 0, check()
+    while ratio > 1 and n_iter < max_iter:
+        chunk = min(check_every, max_iter - n_iter)
+        opt.param_groups[0].update(max_iter=chunk, max_eval=chunk * 5 // 4 + 1)
+        opt.step(closure)
+        n_iter = opt.state[params[0]]["n_iter"]  # cumulative over the calls to step
+        previous, (loss, ratio) = loss, check()
+        if not loss < previous:  # L-BFGS made no progress: it is stuck at the noise floor
+            break
+    return FitInfo(loss, n_iter, ratio, ratio <= 1)
 
 
 def _principal_directions(X: torch.Tensor, K: int) -> torch.Tensor:
@@ -158,12 +177,16 @@ def fit_factor_model(
     seed: int = 0,
     max_iter: int = 10_000,
     tol: float = 1e-3,
+    tol_shared: float = 1e-4,
     device: str | None = None,
 ) -> FactorFit:
     """Fit ``A`` and the weights of every train user.
 
     ``E`` (n, C, d): embeddings of each comparison's candidates, all present. ``chosen`` (n,): index
     of the chosen candidate. ``user`` (n,): index in ``0..n_users-1`` of the user who answered.
+    ``tol`` is the stopping tolerance of each user's weights and ``tol_shared`` that of ``A`` and
+    ``w_bar`` (see ``_minimize``). A user's weights are fitted from few answers, and float32 noise
+    in the features limits how small their gradient can get.
     """
     E, chosen, user = np.asarray(E), np.asarray(chosen), np.asarray(user)
     _check(E, chosen)
@@ -187,7 +210,8 @@ def fit_factor_model(
         penalty = A.square().sum() + w_bar.square().sum() + D.square().sum()
         return (nll + lam / 2 * penalty) / n
 
-    info = _minimize([A, w_bar, D], objective, max_iter, tol, [1.0, 1.0, (n / (counts + lam))[:, None]])
+    blocks = [(1.0, tol_shared), (1.0, tol_shared), ((n / (counts + lam))[:, None], tol)]
+    info = _minimize([A, w_bar, D], objective, max_iter, blocks)
     W = (w_bar + D).detach().cpu().numpy() * scale
     A, W = fix_basis(A.detach().cpu().numpy(), W)
     return FactorFit(A, W, info)
@@ -199,7 +223,7 @@ def fit_linear(
     lam: float,
     *,
     max_iter: int = 10_000,
-    tol: float = 1e-3,
+    tol: float = 1e-4,
     device: str | None = None,
 ) -> tuple[np.ndarray, FitInfo]:
     """One weight vector ``theta`` for everybody: ``p_j = softmax(theta . x_j)``, L2 penalty ``lam``.
@@ -218,5 +242,5 @@ def fit_linear(
         nll = torch.nn.functional.cross_entropy((Xt @ theta.float()).double(), y, reduction="sum")
         return (nll + lam / 2 * theta.square().sum()) / len(y)
 
-    info = _minimize([theta], objective, max_iter, tol, [1.0])
+    info = _minimize([theta], objective, max_iter, [(1.0, tol)])
     return theta.detach().cpu().numpy() * scale, info

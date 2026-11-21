@@ -2,9 +2,10 @@
 
 import numpy as np
 import pytest
+import torch
 
 from activepref.adapt import choice_probs, log_likelihood
-from activepref.factor_model import center, fit_factor_model, fit_linear, fix_basis
+from activepref.factor_model import _minimize, center, fit_factor_model, fit_linear, fix_basis
 from activepref.synthetic import make_population
 
 K, N_USERS, N_FIT = 2, 150, 60
@@ -104,3 +105,35 @@ def test_fit_linear_recovers_one_user():
     est, info = fit_linear(Z, chosen, lam=1e-3, device="cpu")
     assert info.converged
     np.testing.assert_allclose(est, theta, atol=0.1)
+
+
+def _quadratic(target: torch.Tensor):
+    x = torch.zeros_like(target, requires_grad=True)
+    return x, lambda: 0.5 * (x - target).square().sum()
+
+
+def test_minimize_stops_at_once_when_already_converged():
+    x, f = _quadratic(torch.zeros(3, dtype=torch.float64))
+    info = _minimize([x], f, 100, [(1.0, 1e-8)])
+    assert info.converged and info.n_iter == 0
+
+
+def test_minimize_respects_the_iteration_budget():
+    target = torch.tensor([[1.0, -2.0], [3.0, 0.5]], dtype=torch.float64)
+    x, f = _quadratic(target)
+    info = _minimize([x], lambda: f() ** 2, 3, [(1.0, 1e-300)], check_every=2)  # cannot converge
+    assert info.n_iter == 3 and not info.converged
+
+
+def test_minimize_judges_each_row_with_its_weight():
+    target = torch.tensor([[1.0, 1.0], [1.0, 1.0]], dtype=torch.float64)
+    x, f = _quadratic(target)
+    info = _minimize([x], f, 100, [(torch.tensor([[1.0], [1e12]], dtype=torch.float64), 1e-3)])
+    assert info.converged  # the heavy row had to be solved to 1e-15, which a quadratic allows
+    np.testing.assert_allclose(x.detach().numpy(), target.numpy(), atol=1e-12)
+
+
+def test_minimize_gives_up_when_it_stops_making_progress():
+    x = torch.ones(2, dtype=torch.float64, requires_grad=True)
+    info = _minimize([x], lambda: x.abs().sum(), 100_000, [(1.0, 1e-12)])  # the gradient never vanishes
+    assert not info.converged and info.n_iter < 1000
