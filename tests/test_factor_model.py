@@ -1,0 +1,103 @@
+"""Shared factor model fit, checked on synthetic users drawn from the model itself."""
+
+import numpy as np
+import pytest
+
+from activepref.adapt import choice_probs, log_likelihood
+from activepref.factor_model import center, fit_factor_model, fit_linear, fix_basis
+from activepref.synthetic import make_population
+
+K, N_USERS, N_FIT = 2, 150, 60
+
+
+@pytest.fixture(scope="module")
+def pop():
+    return make_population(np.random.default_rng(0), n_users=N_USERS, n_questions=N_FIT + 20, K=K, d=16)
+
+
+def _flat(pop, rows):
+    """All users' comparisons ``rows`` stacked, with the index of the user who answered each."""
+    E = pop.E[:, rows].reshape(-1, *pop.E.shape[2:])
+    chosen = pop.chosen[:, rows].reshape(-1)
+    user = np.repeat(np.arange(N_USERS), pop.E[:, rows].shape[1])
+    return E, chosen, user
+
+
+@pytest.fixture(scope="module")
+def fit(pop):
+    E, chosen, user = _flat(pop, slice(0, N_FIT))
+    return fit_factor_model(E, chosen, user, K, lam=1.0, device="cpu")
+
+
+def _heldout_ll(pop, A, W):
+    """Mean log-likelihood of each user's last 20 answers under weights ``W`` and features ``A e``."""
+    rows = slice(N_FIT, None)
+    lls = [log_likelihood(W[u], pop.E[u, rows] @ A.T, pop.chosen[u, rows]) for u in range(N_USERS)]
+    return np.sum(lls) / (N_USERS * 20)
+
+
+def test_fit_converges(fit):
+    assert fit.info.converged and fit.A.shape == (K, 16) and fit.W.shape == (N_USERS, K)
+
+
+def test_fit_predicts_heldout_answers_almost_as_well_as_the_truth(pop, fit):
+    truth = _heldout_ll(pop, pop.A, pop.W)
+    no_personalization = _heldout_ll(pop, fit.A, np.tile(fit.W.mean(axis=0), (N_USERS, 1)))
+    fitted = _heldout_ll(pop, fit.A, fit.W)
+    assert fitted > no_personalization + 0.05
+    assert fitted > truth - 0.1
+
+
+def test_basis_is_fixed(fit):
+    np.testing.assert_allclose(fit.A @ fit.A.T, np.eye(K), atol=1e-10)
+    cov = np.cov(fit.W, rowvar=False)
+    np.testing.assert_allclose(cov, np.diag(np.diag(cov)), atol=1e-8 * cov.max())
+    assert np.all(np.diff(np.diag(cov)) <= 0) and np.all(fit.W.mean(axis=0) >= 0)
+
+
+def test_fix_basis_keeps_every_reward():
+    rng = np.random.default_rng(1)
+    A, W = rng.standard_normal((3, 10)), rng.standard_normal((50, 3))
+    A2, W2 = fix_basis(A, W)
+    np.testing.assert_allclose(W2 @ A2, W @ A, atol=1e-10)
+
+
+def test_centering_does_not_change_probabilities(pop):
+    E, A, w = pop.E[0], pop.A, pop.W[0]
+    np.testing.assert_allclose(choice_probs(w, center(E) @ A.T), choice_probs(w, E @ A.T), atol=1e-12)
+
+
+def test_fit_is_deterministic(pop, fit):
+    E, chosen, user = _flat(pop, slice(0, N_FIT))
+    again = fit_factor_model(E, chosen, user, K, lam=1.0, device="cpu")
+    np.testing.assert_array_equal(again.A, fit.A)
+    np.testing.assert_array_equal(again.W, fit.W)
+
+
+def test_strong_penalty_gives_every_user_the_same_weights(pop):
+    E, chosen, user = _flat(pop, slice(0, N_FIT))
+    fit = fit_factor_model(E, chosen, user, K, lam=1e5, device="cpu")
+    assert fit.info.converged and np.isfinite(fit.W).all()
+    np.testing.assert_allclose(fit.A @ fit.A.T, np.eye(K), atol=1e-10)  # no drift of the scale into A
+    spread = (fit.W - fit.W.mean(axis=0)).std(axis=0)
+    assert spread.max() < 1e-3 * np.linalg.norm(fit.W.mean(axis=0))
+    assert np.linalg.norm(fit.W.mean(axis=0)) < 10
+
+
+def test_missing_candidates_are_rejected(pop):
+    E, chosen, user = _flat(pop, slice(0, 5))
+    E = E.copy()
+    E[0, 3] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        fit_factor_model(E, chosen, user, K, lam=1.0, device="cpu")
+
+
+def test_fit_linear_recovers_one_user():
+    """With one user's weights shared by everyone, ``fit_linear`` on ``z = A e`` finds them back."""
+    rng = np.random.default_rng(2)
+    Z = rng.standard_normal((5000, 4, K))
+    theta = np.array([1.5, -0.5])
+    chosen = (rng.random((5000, 1)) > choice_probs(theta, Z).cumsum(axis=1)).sum(axis=1)
+    est, info = fit_linear(Z, chosen, lam=1e-3, device="cpu")
+    assert info.converged
+    np.testing.assert_allclose(est, theta, atol=0.1)
