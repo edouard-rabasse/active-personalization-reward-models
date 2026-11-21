@@ -84,11 +84,16 @@ def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
 
 @dataclass(frozen=True)
 class SharedModel:
-    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights."""
+    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights.
+
+    The rows of ``W`` are sorted by their own values (``unlink``) and no annotator ID is stored: the
+    published model describes the population of train users, not who is who. (Anyone refitting
+    the same model locally can still match rows by value.) ``Selection.fit.W`` holds the
+    rows in the order of ``Choices.users()`` for anyone refitting locally.
+    """
 
     A: np.ndarray
     W: np.ndarray
-    annotator_ids: np.ndarray  # (n_train,) the train user of each row of W
     prior_eps: float
 
     @property
@@ -111,7 +116,7 @@ class SharedModel:
             old.rename(out_dir)
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        np.savez(tmp / "model.npz", A=self.A, W=self.W, annotator_ids=self.annotator_ids.astype(str))
+        np.savez(tmp / "model.npz", A=self.A, W=self.W)
         meta = {**meta, "K": self.K, "prior_eps": self.prior_eps, **inputs}
         (tmp / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
         if table is not None:
@@ -121,6 +126,12 @@ class SharedModel:
             out_dir.rename(old)
         tmp.rename(out_dir)
         shutil.rmtree(old, ignore_errors=True)
+
+
+def unlink(W: np.ndarray) -> np.ndarray:
+    """The rows of ``W`` in an order that depends only on their values (lexicographic, first column
+    first). Unlike a seeded shuffle, it cannot be undone from the public seed and split code."""
+    return W[np.lexsort(W.T[::-1])]
 
 
 def _sibling(path: Path, suffix: str) -> Path:
@@ -145,8 +156,9 @@ def load_shared_model(path: str | Path = MODEL_DIR, *, check: bool = True) -> Sh
                     "Refit with `uv run fit-shared-model`."
                 )
     with np.load(path / "model.npz") as f:
-        model = SharedModel(f["A"], f["W"], f["annotator_ids"], meta["prior_eps"])
-    if model.K != meta["K"] or model.W.shape != (len(model.annotator_ids), model.K):
+        model = SharedModel(f["A"], f["W"], meta["prior_eps"])
+    finite = np.isfinite(model.A).all() and np.isfinite(model.W).all()
+    if model.K != meta["K"] or model.W.shape[1] != model.K or not finite:
         raise ValueError(f"{path} is corrupt: A {model.A.shape}, W {model.W.shape}, K = {meta['K']}.")
     return model
 
@@ -251,7 +263,7 @@ def select(
         raise RuntimeError("No factor model converged; raise max_iter or check the data.")
     _, K, lam, fit = best
     _warn_on_edge(cfg, lam, log)
-    model = SharedModel(fit.A, fit.W, ids, cfg.prior_eps)
+    model = SharedModel(fit.A, unlink(fit.W), cfg.prior_eps)
     return Selection(model, lam, fit, pd.DataFrame(rows))
 
 

@@ -90,7 +90,6 @@ def test_save_and_load(selection, tmp_path, fake_inputs):
     loaded = M.load_shared_model(out)  # the reserved key K is not overridden by the caller's meta
     np.testing.assert_array_equal(loaded.A, selection.model.A)
     np.testing.assert_array_equal(loaded.W, selection.model.W)
-    assert list(loaded.annotator_ids) == [f"u{u:03d}" for u in range(N_TRAIN)]
     np.testing.assert_allclose(loaded.prior().cov, selection.model.prior().cov)
 
 
@@ -171,3 +170,14 @@ def test_interrupted_swap_falls_back_to_the_previous_model(selection, tmp_path, 
     assert M.load_shared_model(out).K == selection.model.K
     selection.model.save(out, INPUTS, {})
     assert sorted(p.name for p in tmp_path.iterdir()) == ["m"]
+
+
+def test_saved_weights_are_not_linked_to_users(selection, tmp_path, fake_inputs):
+    selection.model.save(tmp_path / "m", INPUTS, {})
+    with np.load(tmp_path / "m" / "model.npz") as f:
+        assert set(f) == {"A", "W"}
+    W, ordered = selection.model.W, selection.fit.W  # same rows, another order
+    assert not np.array_equal(W, ordered)
+    np.testing.assert_array_equal(np.sort(W, axis=0), np.sort(ordered, axis=0))
+    assert np.all(np.diff(W[:, 0]) >= 0)  # the order comes from the values alone
+    np.testing.assert_array_equal(M.unlink(ordered[::-1]), W)
