@@ -54,6 +54,22 @@ E = load_embeddings(en["comparison_id"])  # (n, 4, 1024) float32, NaN for missin
 
 If the format changes, bump `EMBEDDING_VERSION`, re-upload and update `HUB_REVISION` in `src/activepref/embeddings.py`.
 
+## Shared model
+
+`z = A e` and `r_u = w_uᵀ z`, fitted on the train users. `K` and the penalty are chosen on the dev users (`configs/shared_model.toml`). The fitted model is in `results/shared_model/`, so you don't need to refit it:
+
+```python
+from activepref.choices import held_out_users
+from activepref.experiment import run_experiment
+from activepref.shared_model import load_shared_model
+
+model = load_shared_model()  # A (K, 1024), W (911, K) train weights, no annotator IDs stored
+users = [u.project(model.A) for u in held_out_users("test")]
+results, per_user = run_experiment(users, model.prior(), model.W)
+```
+
+`uv run fit-shared-model` refits it (about 15 min on a GPU) and rewrites `results/shared_model/`, including `selection.csv` with the dev scores of every `(K, lam)` and of the baselines. `load_shared_model` refuses a model fitted on other embeddings, another split or another config; refit after changing the fitting code.
+
 ## Tests and lint
 
 ```bash
