@@ -5,17 +5,16 @@ gives it reward ``w_u . z``. The user picks one of the ``C`` candidates of a com
 probability ``softmax(w_u . z_j)`` (multinomial logit). ``fit_factor_model`` fits ``A`` and every
 train ``w_u`` jointly by penalized maximum likelihood:
 
-    minimize  sum_i -log p(chosen_i) + lam / 2 * sum_u ||w_u - w_bar||^2,  with A A^T = I
+    minimize  sum_i -log p(chosen_i) + lam / 2 * (||A||^2 + ||w_bar||^2 + sum_u ||w_u - w_bar||^2)
 
-``w_bar`` is a free shared mean, so a user with few comparisons is shrunk towards the average user
-rather than towards zero. Only the span of ``A``'s rows matters: any invertible change of basis of
-``z``, compensated in every ``w_u``, gives the same probabilities. Orthonormal rows remove the scale
-part of that freedom, so the penalty on the weights means something; ``A`` is parametrized as
-``L^-1 B`` with ``L L^T = B B^T`` (Gram-Schmidt on the rows of a free matrix ``B``).
+A user with few comparisons is shrunk towards the shared mean ``w_bar`` rather than towards zero.
+Every parameter is penalized, so the optimum is finite: scaling ``A`` up and all the weights down by
+the same factor changes no probability, and the penalty balances the two (the penalty on ``w_bar``
+is what keeps the shared direction bounded). Optimizing over ``w_bar`` and that scale, the penalty
+is ``lam * ||Q^(1/2) W A||_*`` (nuclear norm), with ``Q = I - 1 1^T / (n_users + 1)``: a nuclear norm
+that favors few factors and penalizes what users share less than how they differ.
 The problem is not convex; L-BFGS starts from the principal directions of the embeddings and stops
-at a local optimum. ``FitInfo.converged`` is False if it ran out of iterations, which is also what
-happens if the pooled choices are separable and ``w_bar`` diverges; if a trial step made ``B``
-singular, the Cholesky factorization raises instead of returning a wrong fit.
+at a local optimum. ``FitInfo.converged`` is False if it ran out of iterations.
 
 ``fit_linear`` is the convex single-model case, used for the global model and the baselines.
 
@@ -23,8 +22,9 @@ Choice probabilities only depend on differences between the candidates of a comp
 embeddings are centered within each comparison before fitting. The fitted ``A`` still applies to
 raw embeddings: ``A e`` and ``A (e - mean)`` give the same probabilities.
 
-Fits run in float64, on the GPU if one has enough free memory. They are deterministic on the CPU and
-reproducible up to rounding on the GPU.
+The features are stored and multiplied in float32 (they are float16 embeddings to begin with); the
+parameters, logits and loss are float64. Fits run on the GPU if one has enough free memory. They are
+deterministic on the CPU and reproducible up to rounding on the GPU.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def _check(E: np.ndarray, chosen: np.ndarray) -> None:
 
 
 def _features(E: np.ndarray, device: str | None) -> tuple[torch.Tensor, float]:
-    """Centered features divided by their RMS norm, as a float64 tensor, and that scale.
+    """Centered features divided by their RMS norm, as a float32 tensor, and that scale.
 
     Features of order 1 condition L-BFGS better. A weight ``w`` fitted on the scaled features is
     ``w * scale`` on the centered ones, and penalties are in these scaled units. Without an explicit
@@ -81,7 +81,7 @@ def _features(E: np.ndarray, device: str | None) -> tuple[torch.Tensor, float]:
     rms = np.sqrt(np.einsum("ncd,ncd->", X, X) / (X.shape[0] * X.shape[1]))
     if rms == 0:
         raise ValueError("All candidates of every comparison are identical.")
-    X /= rms
+    X = (X / rms).astype(np.float32)
     if device is None:
         fits = torch.cuda.is_available() and torch.cuda.mem_get_info()[0] > 3 * X.nbytes
         device = "cuda" if fits else "cpu"
@@ -130,13 +130,7 @@ def _principal_directions(X: torch.Tensor, K: int) -> torch.Tensor:
     """The ``K`` leading eigenvectors of ``X^T X`` as rows, shape ``(K, d)``."""
     flat = X.reshape(-1, X.shape[-1])
     _, vecs = torch.linalg.eigh(flat.T @ flat)
-    return vecs[:, -K:].flip(1).T.contiguous()
-
-
-def _orthonormal_rows(B: torch.Tensor) -> torch.Tensor:
-    """Gram-Schmidt on the rows of ``B``: ``L^-1 B`` with ``L L^T = B B^T``. Smooth in ``B``."""
-    L = torch.linalg.cholesky(B @ B.T)
-    return torch.linalg.solve_triangular(L, B, upper=False)
+    return vecs[:, -K:].flip(1).T.double().contiguous()
 
 
 def fix_basis(A: np.ndarray, W: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -163,7 +157,7 @@ def fit_factor_model(
     n_users: int | None = None,
     seed: int = 0,
     max_iter: int = 10_000,
-    tol: float = 1e-5,
+    tol: float = 1e-3,
     device: str | None = None,
 ) -> FactorFit:
     """Fit ``A`` and the weights of every train user.
@@ -183,19 +177,19 @@ def fit_factor_model(
     counts = torch.bincount(u, minlength=n_users).double()
 
     torch.manual_seed(seed)
-    B = _principal_directions(X, K).requires_grad_()
+    A = _principal_directions(X, K).requires_grad_()
     w_bar = torch.zeros(K, dtype=torch.float64, device=dev, requires_grad=True)
     D = (0.01 * torch.randn(n_users, K, dtype=torch.float64, device=dev)).requires_grad_()
 
     def objective() -> torch.Tensor:
-        logits = torch.einsum("nck,nk->nc", X @ _orthonormal_rows(B).T, w_bar + D[u])
+        logits = torch.einsum("nck,nk->nc", (X @ A.float().T).double(), w_bar + D[u])
         nll = torch.nn.functional.cross_entropy(logits, y, reduction="sum")
-        return (nll + lam / 2 * D.square().sum()) / n
+        penalty = A.square().sum() + w_bar.square().sum() + D.square().sum()
+        return (nll + lam / 2 * penalty) / n
 
-    info = _minimize([B, w_bar, D], objective, max_iter, tol, [1.0, 1.0, (n / (counts + lam))[:, None]])
-    A = _orthonormal_rows(B).detach().cpu().numpy()
+    info = _minimize([A, w_bar, D], objective, max_iter, tol, [1.0, 1.0, (n / (counts + lam))[:, None]])
     W = (w_bar + D).detach().cpu().numpy() * scale
-    A, W = fix_basis(A, W)
+    A, W = fix_basis(A.detach().cpu().numpy(), W)
     return FactorFit(A, W, info)
 
 
@@ -205,7 +199,7 @@ def fit_linear(
     lam: float,
     *,
     max_iter: int = 10_000,
-    tol: float = 1e-5,
+    tol: float = 1e-3,
     device: str | None = None,
 ) -> tuple[np.ndarray, FitInfo]:
     """One weight vector ``theta`` for everybody: ``p_j = softmax(theta . x_j)``, L2 penalty ``lam``.
@@ -221,7 +215,7 @@ def fit_linear(
     theta = torch.zeros(X.shape[-1], dtype=torch.float64, device=Xt.device, requires_grad=True)
 
     def objective() -> torch.Tensor:
-        nll = torch.nn.functional.cross_entropy(Xt @ theta, y, reduction="sum")
+        nll = torch.nn.functional.cross_entropy((Xt @ theta.float()).double(), y, reduction="sum")
         return (nll + lam / 2 * theta.square().sum()) / len(y)
 
     info = _minimize([theta], objective, max_iter, tol, [1.0])

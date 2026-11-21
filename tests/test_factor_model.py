@@ -74,14 +74,17 @@ def test_fit_is_deterministic(pop, fit):
     np.testing.assert_array_equal(again.W, fit.W)
 
 
-def test_strong_penalty_gives_every_user_the_same_weights(pop):
+def _relative_spread(W):
+    """Share of the weights' size that differs between users, in [0, 1]."""
+    return np.linalg.norm(W - W.mean(axis=0)) / np.linalg.norm(W)
+
+
+def test_penalty_pulls_users_together_without_diverging(pop, fit):
     E, chosen, user = _flat(pop, slice(0, N_FIT))
-    fit = fit_factor_model(E, chosen, user, K, lam=1e5, device="cpu")
-    assert fit.info.converged and np.isfinite(fit.W).all()
-    np.testing.assert_allclose(fit.A @ fit.A.T, np.eye(K), atol=1e-10)  # no drift of the scale into A
-    spread = (fit.W - fit.W.mean(axis=0)).std(axis=0)
-    assert spread.max() < 1e-3 * np.linalg.norm(fit.W.mean(axis=0))
-    assert np.linalg.norm(fit.W.mean(axis=0)) < 10
+    strong = fit_factor_model(E, chosen, user, K, lam=30.0, device="cpu")
+    assert strong.info.converged and _relative_spread(strong.W) < _relative_spread(fit.W)
+    huge = fit_factor_model(E, chosen, user, K, lam=1e5, device="cpu")
+    assert huge.info.converged and np.abs(huge.W).max() < 1e-6  # everything shrinks to zero
 
 
 def test_missing_candidates_are_rejected(pop):
