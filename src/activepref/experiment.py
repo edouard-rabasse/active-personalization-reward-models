@@ -27,6 +27,7 @@ from activepref.selection import (
     mutual_information,
     random,
     run_replay,
+    shadow,
     uncertainty,
 )
 
@@ -140,3 +141,25 @@ def run_experiment(
         )
     results = pd.DataFrame(rows, columns=["user_id", "strategy", "seed", "k", "accuracy", "log_lik", "asked"])
     return results, pd.DataFrame(user_rows, columns=USER_COLUMNS)
+
+
+def selector_agreement(
+    users: Iterable[UserData], prior: Prior, *, k_max: int = 10, seed: int = 0, mi_samples: int = 256
+) -> pd.DataFrame:
+    """Where mutual information departs from D-optimal: one row per (user, k).
+
+    Along each user's D-optimal run, before question ``k + 1``: ``same_question`` says whether
+    mutual information would ask the same one, ``rank_corr`` is the Spearman correlation of the two
+    scores over the unasked questions.
+    """
+    rows = []
+    for user in users:
+        log: list[tuple[int, bool, float]] = []
+        strategy = shadow(
+            d_optimal, mutual_information(mi_samples), log, zlib.crc32(str(user.user_id).encode())
+        )
+        run_replay(
+            user.pool, LabelOracle(user.pool_chosen), prior, strategy, k_max, _rng(seed, user.user_id, 1, 0)
+        )
+        rows += [(user.user_id, *entry) for entry in log]
+    return pd.DataFrame(rows, columns=["user_id", "k", "same_question", "rank_corr"])

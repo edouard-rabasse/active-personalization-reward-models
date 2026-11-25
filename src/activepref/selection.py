@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.stats import spearmanr
 
 from activepref.adapt import Prior, choice_probs, fisher_info, map_estimate, posterior_precision
 
@@ -148,6 +149,27 @@ def fixed_questionnaire(scores: np.ndarray) -> Strategy:
     """
     scores = np.array(scores, dtype=np.float64)
     return lambda state, rng: scores
+
+
+def shadow(primary: Strategy, other: Strategy, log: list[tuple[int, bool, float]], seed: int = 0) -> Strategy:
+    """``primary``, while recording at each step what ``other`` would have done in the same state.
+
+    Appends ``(k, same_question, rank_corr)`` to ``log``: the number of questions already asked,
+    whether both strategies pick the same next question, and the Spearman correlation of their
+    scores over the unasked questions. ``other`` draws from its own generator, so the run is exactly
+    the one ``primary`` would have made alone.
+    """
+
+    def score(state: ReplayState, rng: np.random.Generator) -> np.ndarray:
+        k = int(state.asked.sum())
+        a = primary(state, rng)
+        b = other(state, np.random.default_rng([seed, k]))
+        free = ~state.asked
+        same = bool(np.argmax(np.where(free, a, -np.inf)) == np.argmax(np.where(free, b, -np.inf)))
+        log.append((k, same, float(spearmanr(a[free], b[free]).statistic)))
+        return a
+
+    return score
 
 
 # --------------------------------------------------------------------------------------------------

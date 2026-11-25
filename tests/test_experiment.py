@@ -5,7 +5,9 @@ import pandas as pd
 import pytest
 
 from activepref.adapt import Prior, choice_probs
-from activepref.experiment import USER_COLUMNS, flip_labels, run_experiment
+from activepref.experiment import USER_COLUMNS, flip_labels, run_experiment, selector_agreement
+from activepref.run_selection import DESCRIPTIVE_CONTRASTS, analyze, plot_curves
+from activepref.selection import LabelOracle, d_optimal, run_replay, shadow
 from activepref.stats import PRIMARY_CONTRASTS, compare, holm, mean_curves, paired_test, user_auc
 from activepref.synthetic import make_population
 
@@ -155,3 +157,43 @@ def test_compare_reports_the_primary_family(run):
     assert (table["p_holm"] >= table["p_value"]).all() and (table["n_users"] == 20).all()
     assert np.allclose(table["mean_diff"], table["mean_strategy"] - table["mean_reference"])
     assert (table["reject"] == (table["p_holm"] < 0.05)).all()
+
+
+# --------------------------------------------------------------------------------------------------
+# D-optimal against mutual information, and the run script's tables
+# --------------------------------------------------------------------------------------------------
+
+
+def test_selector_agreement_shadows_d_optimal_without_changing_its_run(setup):
+    users, prior, _ = setup
+    table = selector_agreement(users, prior, mi_samples=64)
+    assert len(table) == 20 * 10 and set(table["k"]) == set(range(10))
+    assert table["rank_corr"].between(-1, 1).all() and table["same_question"].isin([True, False]).all()
+    # The two scores measure nearly the same thing, so they rank the questions alike.
+    assert table["rank_corr"].mean() > 0.5
+    # A strategy shadowed by itself always agrees with itself, and asks what it asks alone.
+    u = users[0]
+    log = []
+    alone = run_replay(u.pool, LabelOracle(u.pool_chosen), prior, d_optimal)
+    twin = run_replay(u.pool, LabelOracle(u.pool_chosen), prior, shadow(d_optimal, d_optimal, log))
+    assert np.array_equal(alone.asked, twin.asked)
+    assert [k for k, _, _ in log] == list(range(10)) and all(same for _, same, _ in log)
+    assert np.allclose([corr for _, _, corr in log], 1)
+
+
+def test_analyze_gives_curves_tests_and_descriptive_contrasts_for_both_metrics(run):
+    results, _ = run
+    curves, tests, extra = analyze(results, 0.1)
+    assert len(curves) == 2 * 5 * 11 and set(curves["metric"]) == {"accuracy", "log_lik"}
+    assert list(tests["hypothesis"]) == ["H1", "H1b"] * 2 and (tests["label_noise"] == 0.1).all()
+    assert len(extra) == 2 * len(DESCRIPTIVE_CONTRASTS) and "p_holm" not in extra and "reject" not in extra
+    start = curves[curves["k"] == 0].groupby("metric")["value"].nunique()
+    assert (start == 1).all()  # before any question, every strategy is at the same point
+
+
+def test_plot_curves_writes_both_files(run, tmp_path):
+    results, per_user = run
+    curves, _, _ = analyze(results, 0.0)
+    reference = per_user.drop(columns=["user_id", "n_pool", "n_test"]).mean().to_dict()
+    plot_curves(curves, reference, len(per_user), "dev", tmp_path / "curves")
+    assert (tmp_path / "curves.png").stat().st_size > 10_000 and (tmp_path / "curves.pdf").exists()
