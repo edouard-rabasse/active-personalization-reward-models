@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from activepref.adapt import Prior
-from activepref.experiment import flip_labels, run_experiment
+from activepref.adapt import Prior, choice_probs
+from activepref.experiment import USER_COLUMNS, flip_labels, run_experiment
 from activepref.stats import PRIMARY_CONTRASTS, compare, holm, mean_curves, paired_test, user_auc
 from activepref.synthetic import make_population
 
@@ -39,7 +39,7 @@ def test_results_have_one_row_per_user_strategy_seed_and_k(run):
     assert len(results) == 20 * (5 + 4) * 11
     assert not results.duplicated(["user_id", "strategy", "seed", "k"]).any()
     assert results["accuracy"].between(0, 1).all()
-    assert list(per_user.columns) == ["user_id", "n_pool", "n_test", "no_adaptation", "oracle"]
+    assert list(per_user.columns) == USER_COLUMNS
     assert (per_user["n_pool"] == 30).all() and (per_user["n_test"] == 30).all()
 
 
@@ -47,7 +47,20 @@ def test_before_any_question_every_strategy_equals_no_adaptation(run):
     results, per_user = run
     start = results[results["k"] == 0].merge(per_user, on="user_id")
     assert np.allclose(start["accuracy"], start["no_adaptation"])
+    assert np.allclose(start["log_lik"], start["no_adaptation_log_lik"])
     assert start["asked"].isna().all()
+
+
+def test_log_likelihood_is_per_comparison_and_improves_with_the_whole_pool(setup, run):
+    users, prior, _ = setup
+    results, per_user = run
+    # Per comparison: for the first user, recompute it from the choice probabilities.
+    u = users[0]
+    p = choice_probs(prior.mean, u.test.Z)[np.arange(len(u.test)), u.test_chosen]
+    assert per_user["no_adaptation_log_lik"][0] == pytest.approx(np.log(p).mean())
+    assert (results["log_lik"] < 0).all()
+    # On data drawn from the model, learning from the whole pool beats not adapting, on average.
+    assert per_user["oracle_log_lik"].mean() > per_user["no_adaptation_log_lik"].mean()
 
 
 def test_each_run_asks_ten_distinct_questions_from_the_pool(run):
@@ -109,6 +122,9 @@ def test_user_auc_averages_k_from_one_then_seeds():
     assert auc.loc["u", "random"] == pytest.approx(0.4)  # mean of 0.3 and 0.5; k = 0 ignored
     assert auc.loc["u", "d_optimal"] == pytest.approx(0.6)
     curves = mean_curves(results)
+    # The same summaries work on any metric column.
+    by_metric = user_auc(results.assign(log_lik=-results["accuracy"]), "log_lik")
+    assert by_metric.loc["u", "random"] == pytest.approx(-0.4)
     assert curves.loc[1, "random"] == pytest.approx(0.3) and curves.loc[0, "d_optimal"] == pytest.approx(0.9)
 
 

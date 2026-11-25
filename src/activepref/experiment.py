@@ -2,9 +2,9 @@
 
     results, users = run_experiment(test_users, prior, W_train)
 
-``results`` has one row per (user, strategy, seed, k): the accuracy on the user's test comparisons
-after ``k`` questions. ``users`` has one row per user with the two reference points, the accuracy
-with no adaptation and the oracle accuracy. ``activepref.stats`` turns ``results`` into the tests.
+``results`` has one row per (user, strategy, seed, k): the accuracy and the log-likelihood on the
+user's test comparisons after ``k`` questions. ``users`` has one row per user with the two reference
+points, no adaptation and the oracle, on both metrics. ``activepref.stats`` turns ``results`` into the tests.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from activepref.adapt import Prior, map_estimate, top1_accuracy
+from activepref.adapt import Prior, log_likelihood, map_estimate, top1_accuracy
 from activepref.selection import (
     LabelOracle,
     QuestionSet,
@@ -32,6 +32,15 @@ from activepref.selection import (
 
 # Strategies whose choices depend on random draws; only `random` is averaged over several seeds.
 RANDOM = "random"
+USER_COLUMNS = [
+    "user_id",
+    "n_pool",
+    "n_test",
+    "no_adaptation",
+    "oracle",
+    "no_adaptation_log_lik",
+    "oracle_log_lik",
+]
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,16 @@ def flip_labels(chosen: np.ndarray, mask: np.ndarray, rate: float, rng: np.rando
         others = np.flatnonzero(mask[i] & (np.arange(mask.shape[1]) != chosen[i]))
         chosen[i] = rng.choice(others)
     return chosen
+
+
+def mean_log_lik(W: np.ndarray, questions: QuestionSet, chosen: np.ndarray) -> np.ndarray:
+    """Log-probability of the user's choices, per comparison, for each weight vector of ``W`` (T, K).
+
+    Accuracy only counts whether the top candidate is the chosen one; this also credits putting more
+    probability on it. Guessing uniformly among four candidates gives ``log(1/4) = -1.386``.
+    """
+    W = np.atleast_2d(W)
+    return np.array([log_likelihood(w, questions.Z, chosen, questions.mask) for w in W]) / len(questions)
 
 
 def _rng(seed: int, user_id: str, *stream: int) -> np.random.Generator:
@@ -101,8 +120,11 @@ def run_experiment(
                 rng = _rng(seed, user.user_id, 1, s)
                 replay = run_replay(user.pool, LabelOracle(pool_chosen), prior, strategy, k_max, rng)
                 accuracy = top1_accuracy(replay.W, user.test.Z, user.test_chosen, user.test.mask)
+                log_lik = mean_log_lik(replay.W, user.test, user.test_chosen)
                 asked = [None, *user.pool.ids[replay.asked].tolist()]
-                rows += [(user.user_id, name, s, k, accuracy[k], asked[k]) for k in range(k_max + 1)]
+                rows += [
+                    (user.user_id, name, s, k, accuracy[k], log_lik[k], asked[k]) for k in range(k_max + 1)
+                ]
         w_oracle = map_estimate(user.pool.Z, pool_chosen, prior, user.pool.mask)
         test = (user.test.Z, user.test_chosen, user.test.mask)
         user_rows.append(
@@ -112,8 +134,9 @@ def run_experiment(
                 len(user.test),
                 float(top1_accuracy(prior.mean, *test)),
                 float(top1_accuracy(w_oracle, *test)),
+                float(mean_log_lik(prior.mean, user.test, user.test_chosen)[0]),
+                float(mean_log_lik(w_oracle, user.test, user.test_chosen)[0]),
             )
         )
-    results = pd.DataFrame(rows, columns=["user_id", "strategy", "seed", "k", "accuracy", "asked"])
-    per_user = pd.DataFrame(user_rows, columns=["user_id", "n_pool", "n_test", "no_adaptation", "oracle"])
-    return results, per_user
+    results = pd.DataFrame(rows, columns=["user_id", "strategy", "seed", "k", "accuracy", "log_lik", "asked"])
+    return results, pd.DataFrame(user_rows, columns=USER_COLUMNS)
