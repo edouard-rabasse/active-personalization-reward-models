@@ -45,7 +45,7 @@ from activepref.choices import Choices, HeldOutUser, held_out_users, load_choice
 from activepref.data import processed_dir
 from activepref.embeddings import embeddings_dir
 from activepref.factor_model import FactorFit, LinearFit, fit_factor_model, fit_linear
-from activepref.splits import Splits, load_splits
+from activepref.splits import LANGS, Splits, load_splits
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "configs" / "shared_model.toml"
@@ -159,30 +159,36 @@ def unlink(W: np.ndarray) -> np.ndarray:
     return W[np.lexsort(W.T[::-1])]
 
 
+def model_dir(variant: str = "base", lang: str = "en") -> Path:
+    """Where a variant's model is saved: ``results/<name>/`` for English, ``results/<lang>/<name>/`` else."""
+    default = VARIANTS[variant][1]
+    return default if lang == "en" else default.parent / lang / default.name
+
+
 def _sibling(path: Path, suffix: str) -> Path:
     return path.with_name(path.name + suffix)
 
 
 def load_shared_model(
-    path: str | Path | None = None, *, variant: str = "base", check: bool = True
+    path: str | Path | None = None, *, variant: str = "base", lang: str = "en", check: bool = True
 ) -> SharedModel:
-    """The saved model of ``variant`` (``base``, the model of the plan, or ``slots``).
+    """The saved model of ``variant`` (``base``, the model of the plan, or ``slots``) for ``lang``.
 
-    With ``check`` (the default), raises if it was fitted on other embeddings, another split or
-    another config than the variant's; this rebuilds the split, which takes a few seconds.
+    With ``check`` (the default), raises if it was fitted on other embeddings, another split (another
+    language included) or another config than the variant's; this rebuilds the split, which takes a
+    few seconds.
     """
-    config_path, default_dir = VARIANTS[variant]
-    cfg = load_config(config_path)
-    path = Path(default_dir if path is None else path)
+    cfg = load_config(VARIANTS[variant][0])
+    path = Path(model_dir(variant, lang) if path is None else path)
     if not path.exists() and _sibling(path, ".old").exists():  # a save was interrupted mid-swap
         path = _sibling(path, ".old")
     meta = json.loads((path / "meta.json").read_text())
     if check:
-        for key, current in _inputs(load_splits(), cfg).items():
+        for key, current in _inputs(load_splits(lang=lang), cfg).items():
             if meta.get(key) != current:
                 raise ValueError(
                     f"{path} was fitted with another {key} than the current one. "
-                    f"Refit with `uv run fit-shared-model --variant {variant}`."
+                    f"Refit with `uv run fit-shared-model --variant {variant} --lang {lang}`."
                 )
     with np.load(path / "model.npz") as f:
         if cfg.slot_intercepts and "b" not in f:
@@ -348,15 +354,16 @@ def fit_and_save(
     cfg: ModelConfig | None = None,
     device: str | None = None,
     variant: str = "base",
+    lang: str = "en",
 ) -> Selection:
-    config_path, default_dir = VARIANTS[variant]
-    cfg = cfg or load_config(config_path)
-    out_dir = default_dir if out_dir is None else out_dir
-    splits = load_splits()
+    cfg = cfg or load_config(VARIANTS[variant][0])
+    out_dir = model_dir(variant, lang) if out_dir is None else out_dir
+    splits = load_splits(lang=lang)
     train = load_choices("train", splits=splits)
     dev_users = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits)
     print(
-        f"{len(train)} train comparisons from {len(set(train.annotator_id))} users; {len(dev_users)} dev users"
+        f"{lang}: {len(train)} train comparisons from {len(set(train.annotator_id))} users; "
+        f"{len(dev_users)} dev users"
     )
     sel = select(train, dev_users, cfg, device=device)
     check_sanity_gate(sel.table, sel.model.K, sel.lam)
@@ -376,15 +383,20 @@ def fit_and_save(
 
 
 def main() -> None:
-    """``uv run fit-shared-model``: choose K and lam on dev, save the model to results/shared_model/."""
+    """``uv run fit-shared-model [--variant slots] [--lang pt]``: choose K and lam on dev, save the model.
+
+    English models go to ``results/shared_model[_slots]/``, other languages to
+    ``results/<lang>/shared_model[_slots]/``.
+    """
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument(
         "--variant", choices=list(VARIANTS), default="base", help="slots adds slot intercepts"
     )
+    parser.add_argument("--lang", choices=LANGS, default="en", help="language of the split (R2)")
     parser.add_argument("--out", type=Path, default=None, help="default: the variant's folder in results/")
     parser.add_argument("--device", default=None, help="cpu or cuda (default: cuda if available)")
     args = parser.parse_args()
-    fit_and_save(args.out, device=args.device, variant=args.variant)
+    fit_and_save(args.out, device=args.device, variant=args.variant, lang=args.lang)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+# Train / dev / test split of Italian annotators, for R2 (see src/activepref/splits.py).
+# Same settings as configs/splits.toml except the language, which must match the file name.
+# Select it with `--lang it`; configs/splits.toml (English) is never changed.
+
+seed = 20261120
+
+lang = "it"
+
+train = 0.7
+dev = 0.1
+test = 0.2
+
+min_per_side = 30

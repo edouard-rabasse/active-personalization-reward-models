@@ -197,3 +197,10 @@ def test_plot_curves_writes_both_files(run, tmp_path):
     reference = per_user.drop(columns=["user_id", "n_pool", "n_test"]).mean().to_dict()
     plot_curves(curves, reference, len(per_user), "dev", tmp_path / "curves")
     assert (tmp_path / "curves.png").stat().st_size > 10_000 and (tmp_path / "curves.pdf").exists()
+
+
+def test_outputs_per_language():
+    from activepref.run_selection import output_name
+
+    assert output_name("base") == "selection" and output_name("slots") == "selection_slots"
+    assert output_name("slots", "hi") == "hi/selection_slots"

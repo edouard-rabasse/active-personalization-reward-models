@@ -127,3 +127,38 @@ def test_config_file_loads():
 def test_bad_fractions_rejected():
     with pytest.raises(ValueError, match="must be 1"):
         S.SplitConfig(seed=1, train=0.8, dev=0.1, test=0.2)
+
+
+@pytest.mark.parametrize("lang", S.LANGS)
+def test_every_language_has_its_own_config(lang):
+    path = S.config_path(lang)
+    assert path.exists()
+    assert S.load_config(path).lang == lang
+    assert (path == S.CONFIG_PATH) == (lang == "en")  # English keeps configs/splits.toml
+
+
+def test_other_languages_share_the_english_settings():
+    en = S.load_config(S.CONFIG_PATH)
+    for lang in S.LANGS:
+        cfg = S.load_config(S.config_path(lang))
+        assert (cfg.seed, cfg.train, cfg.dev, cfg.test, cfg.min_per_side) == (
+            en.seed,
+            en.train,
+            en.dev,
+            en.test,
+            en.min_per_side,
+        )
+
+
+def test_unknown_language_is_refused():
+    with pytest.raises(ValueError, match="No split config"):
+        S.config_path("de")
+
+
+def test_load_splits_uses_the_language_config(monkeypatch):
+    seen = []
+    monkeypatch.setattr(S, "load_comparisons", lambda lang, columns: seen.append(lang) or pd.DataFrame())
+    monkeypatch.setattr(S, "make_splits", lambda comps, cfg: cfg)
+    assert S.load_splits(lang="fr").lang == "fr"
+    assert S.load_splits().lang == "en"
+    assert seen == ["fr", "en"]

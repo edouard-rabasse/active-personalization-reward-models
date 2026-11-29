@@ -34,6 +34,7 @@ from activepref.choices import held_out_users
 from activepref.data import data_dir
 from activepref.experiment import run_experiment, selector_agreement
 from activepref.shared_model import VARIANTS, load_shared_model
+from activepref.splits import LANGS, load_splits
 from activepref.stats import compare, mean_curves, user_auc
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,20 +133,24 @@ def plot_curves(
     plt.close(fig)
 
 
-def output_name(variant: str) -> str:
-    """The results folder of a variant: ``selection`` for the model of the plan."""
-    return "selection" if variant == "base" else f"selection_{variant}"
+def output_name(variant: str, lang: str = "en") -> str:
+    """The results folder of a variant: ``selection`` for the model of the plan, under ``<lang>/``
+    for languages other than English."""
+    name = "selection" if variant == "base" else f"selection_{variant}"
+    return name if lang == "en" else f"{lang}/{name}"
 
 
-def run(group: str, seed: int = 0, variant: str = "base") -> dict[str, pd.DataFrame | dict]:
-    """Replay every strategy on the eligible users of ``group`` and write the outputs."""
-    model = load_shared_model(variant=variant)
+def run(group: str, seed: int = 0, variant: str = "base", lang: str = "en") -> dict[str, pd.DataFrame | dict]:
+    """Replay every strategy on the eligible users of ``group`` in ``lang`` and write the outputs."""
+    model = load_shared_model(variant=variant, lang=lang)
     prior = model.prior()
-    users = [u.project(model.A, model.b) for u in held_out_users(group)]
-    private = data_dir() / output_name(variant) / group
+    users = [u.project(model.A, model.b) for u in held_out_users(group, splits=load_splits(lang=lang))]
+    private = data_dir() / output_name(variant, lang) / group
     private.mkdir(parents=True, exist_ok=True)
     parts: dict[str, list[pd.DataFrame]] = {"curves": [], "tests": [], "descriptive": []}
     summary = {"group": group, "n_users": len(users), "K": model.K, "seed": seed}
+    if lang != "en":
+        summary = {"lang": lang, **summary}
     for noise in NOISE_LEVELS:
         results, per_user = run_experiment(users, prior, model.W, label_noise=noise, seed=seed)
         tag = f"noise{round(100 * noise):02d}"
@@ -163,12 +168,13 @@ def run(group: str, seed: int = 0, variant: str = "base") -> dict[str, pd.DataFr
     tables["agreement"] = agreement.reset_index()
     if variant != "base":
         summary = {"variant": variant, **summary}
-    out = ROOT / "results" / output_name(variant) / group
+    out = ROOT / "results" / output_name(variant, lang) / group
     out.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
         table.to_csv(out / f"{name}.csv", index=False, float_format="%.6g")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     note = "" if model.b is None else ", shared model with slot intercepts"
+    note += "" if lang == "en" else f", {lang}"
     plot_curves(tables["curves"], summary["noise00"], len(users), group, out / "curves", note)
     return {**tables, "summary": summary}
 
@@ -180,8 +186,9 @@ def main() -> None:
     parser.add_argument(
         "--variant", choices=list(VARIANTS), default="base", help="slots: the second analysis"
     )
+    parser.add_argument("--lang", choices=LANGS, default="en", help="language of the split (R2)")
     args = parser.parse_args()
-    out = run(args.group, args.seed, args.variant)
+    out = run(args.group, args.seed, args.variant, args.lang)
     pd.set_option("display.width", 200)
     pd.set_option("display.max_columns", 30)
     print(json.dumps(out["summary"], indent=2))

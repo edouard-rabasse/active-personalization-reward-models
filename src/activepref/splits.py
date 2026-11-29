@@ -34,7 +34,10 @@ import pandas as pd
 
 from activepref.data import load_comparisons
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "splits.toml"
+CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+CONFIG_PATH = CONFIG_DIR / "splits.toml"
+# Languages with a split config. English is the primary analysis; the others are R2.
+LANGS = ("en", "pt", "it", "fr", "hi")
 GROUPS = ("train", "dev", "test")
 ROLES = ("pool", "test")
 COMPARISON_COLS = ["comparison_id", "conversation_id", "annotator_id", "lang", "country", "n_responses"]
@@ -52,6 +55,17 @@ class SplitConfig:
     def __post_init__(self):
         if not np.isclose(self.train + self.dev + self.test, 1.0):
             raise ValueError(f"train + dev + test must be 1, got {self.train + self.dev + self.test}")
+
+
+def config_path(lang: str = "en") -> Path:
+    """The split config of ``lang``: ``configs/splits.toml`` for English, ``splits_<lang>.toml`` otherwise.
+
+    Each language has its own file, so working on one language never changes another's split (and
+    never invalidates the models fitted on it).
+    """
+    if lang not in LANGS:
+        raise ValueError(f"No split config for {lang!r}; known languages: {', '.join(LANGS)}.")
+    return CONFIG_PATH if lang == "en" else CONFIG_DIR / f"splits_{lang}.toml"
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> SplitConfig:
@@ -145,9 +159,12 @@ def make_splits(comps: pd.DataFrame, cfg: SplitConfig | None = None) -> Splits:
     return Splits(ann, out[["comparison_id", "conversation_id", "annotator_id", "group", "role"]])
 
 
-def load_splits(cfg: SplitConfig | None = None) -> Splits:
-    """``make_splits`` on the comparisons from ``load_comparisons``."""
-    cfg = cfg or load_config()
+def load_splits(cfg: SplitConfig | None = None, *, lang: str = "en") -> Splits:
+    """``make_splits`` on the comparisons from ``load_comparisons``, with ``lang``'s split config."""
+    if cfg is None:
+        cfg = load_config(config_path(lang))
+        if cfg.lang != lang:
+            raise ValueError(f"{config_path(lang)} says lang = {cfg.lang!r}, expected {lang!r}.")
     return make_splits(load_comparisons(lang=cfg.lang, columns=COMPARISON_COLS), cfg)
 
 
@@ -163,8 +180,12 @@ def eligibility_table(annotators: pd.DataFrame) -> pd.DataFrame:
 
 
 def main() -> None:
-    """``uv run show-splits``: print the split's sizes and the eligibility table."""
-    cfg = load_config()
+    """``uv run show-splits [--lang pt]``: print the split's sizes and the eligibility table."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--lang", choices=LANGS, default="en")
+    cfg = load_config(config_path(parser.parse_args().lang))
     ann, comps = load_splits(cfg)
     print(
         f"Split of {cfg.lang} annotators, seed {cfg.seed}, eligible = pool and test >= {cfg.min_per_side}\n"

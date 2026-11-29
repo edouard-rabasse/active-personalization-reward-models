@@ -83,7 +83,7 @@ def test_sanity_gate_rejects_chance(selection):
 @pytest.fixture
 def fake_inputs(monkeypatch):
     """Model checks against INPUTS instead of rebuilding the real split."""
-    monkeypatch.setattr(M, "load_splits", lambda: None)
+    monkeypatch.setattr(M, "load_splits", lambda **kw: None)
     monkeypatch.setattr(M, "load_config", lambda *path: CFG)
     monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
 
@@ -143,7 +143,7 @@ def test_non_converged_fits_are_never_chosen(data, monkeypatch):
 def test_fit_and_save_never_loads_test_users(data, tmp_path, monkeypatch):
     train, dev = data
     groups = []
-    monkeypatch.setattr(M, "load_splits", lambda: None)
+    monkeypatch.setattr(M, "load_splits", lambda **kw: None)
     monkeypatch.setattr(M, "load_choices", lambda group, splits: groups.append(group) or train)
     monkeypatch.setattr(M, "held_out_users", lambda group, **kw: groups.append(group) or dev)
     monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
@@ -162,7 +162,7 @@ def test_real_inputs_survive_a_save(selection, tmp_path, monkeypatch):
     """The config holds tuples, which meta.json reads back as lists: they must still compare equal."""
     comps = pd.DataFrame({"comparison_id": ["a"], "group": ["train"], "role": [pd.NA]}, dtype="string")
     splits = S.Splits(pd.DataFrame(), comps)
-    monkeypatch.setattr(M, "load_splits", lambda: splits)
+    monkeypatch.setattr(M, "load_splits", lambda **kw: splits)
     monkeypatch.setattr(M, "load_config", lambda *path: CFG)
     selection.model.save(tmp_path / "m", M._inputs(splits, CFG), {})
     assert M.load_shared_model(tmp_path / "m").K == selection.model.K
@@ -237,7 +237,7 @@ def test_slots_variant_fits_saves_and_loads_the_intercepts(tmp_path, monkeypatch
     position = with_b.table[with_b.table["model"] == "position"].iloc[0]
     assert position["acc_k0"] > M.CHANCE + 0.05
 
-    monkeypatch.setattr(M, "load_splits", lambda: None)
+    monkeypatch.setattr(M, "load_splits", lambda **kw: None)
     monkeypatch.setattr(M, "load_config", lambda *path: CFG_SLOTS)
     monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
     with_b.model.save(tmp_path / "m", INPUTS, {})
@@ -248,3 +248,30 @@ def test_slots_variant_fits_saves_and_loads_the_intercepts(tmp_path, monkeypatch
     without.model.save(tmp_path / "plain", INPUTS, {})
     with pytest.raises(ValueError, match="no slot intercepts"):
         M.load_shared_model(tmp_path / "plain")
+
+
+def test_model_folders_per_language():
+    assert M.model_dir("base") == M.MODEL_DIR  # English keeps the committed folders
+    assert M.model_dir("slots") == M.VARIANTS["slots"][1]
+    assert M.model_dir("slots", "pt") == M.ROOT / "results" / "pt" / "shared_model_slots"
+
+
+def test_fit_and_save_uses_the_language_split(data, tmp_path, monkeypatch):
+    train, dev = data
+    langs = []
+    monkeypatch.setattr(M, "load_splits", lambda lang="en": langs.append(lang))
+    monkeypatch.setattr(M, "load_choices", lambda group, splits: train)
+    monkeypatch.setattr(M, "held_out_users", lambda group, **kw: dev)
+    monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
+    M.fit_and_save(tmp_path / "m", CFG, device="cpu", lang="it")
+    assert langs == ["it"]
+
+
+def test_model_of_another_language_is_refused(selection, tmp_path, fake_inputs, monkeypatch):
+    selection.model.save(tmp_path / "m", INPUTS, {})
+    monkeypatch.setattr(
+        M, "_inputs", lambda splits, cfg: {**INPUTS, "split_sha256": "en" if splits == "en" else "other"}
+    )
+    monkeypatch.setattr(M, "load_splits", lambda lang="en": lang)
+    with pytest.raises(ValueError, match="--lang pt"):
+        M.load_shared_model(tmp_path / "m", lang="pt")
