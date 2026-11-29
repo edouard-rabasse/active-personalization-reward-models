@@ -1,0 +1,44 @@
+{
+  "generator": "Qwen/Qwen2.5-0.5B-Instruct",
+  "max_new_tokens": 200,
+  "k": 2,
+  "cluster_sizes": [
+    536,
+    375
+  ],
+  "train_users_A": 536,
+  "train_users_B": 375,
+  "distance_A_B_in_prior_sd": 1.5944,
+  "n_prompts": 200,
+  "n_candidates": 8,
+  "same_pick": {
+    "A = B": 0.69,
+    "A = global": 0.83,
+    "B = global": 0.835
+  },
+  "same_pick_if_random": 0.125,
+  "reward_correlation_A_B": 0.8645027472169013,
+  "standardized_reward": {
+    "A": {
+      "A": 1.483545670724992,
+      "B": 1.2309521914277337,
+      "global": 1.412017446770081
+    },
+    "B": {
+      "A": 1.3164752156221404,
+      "B": 1.4553901537841347,
+      "global": 1.4265730984107643
+    },
+    "global": {
+      "A": 1.421255261032722,
+      "B": 1.4211897292682585,
+      "global": 1.470460938396564
+    }
+  },
+  "mean_words": {
+    "A": 150.475,
+    "B": 149.15,
+    "global": 149.39,
+    "all candidates": 148.27625
+  }
+}
