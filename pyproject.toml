@@ -26,6 +26,7 @@ embed = "activepref.embeddings:main"
 show-splits = "activepref.splits:main"
 fit-shared-model = "activepref.shared_model:main"
 run-selection = "activepref.run_selection:main"
+cluster-policy = "activepref.cluster_policy:main"
 
 [build-system]
 requires = ["uv_build>=0.12.18,<0.13.0"]
