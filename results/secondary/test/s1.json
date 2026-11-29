@@ -1,0 +1,8 @@
+{
+  "group": "test",
+  "n_users": 161,
+  "global_lam": 0.1,
+  "global_accuracy": 0.411622,
+  "global_log_lik": -1.278147,
+  "mean_atypicality": 0.588823
+}

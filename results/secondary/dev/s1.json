@@ -1,0 +1,8 @@
+{
+  "group": "dev",
+  "n_users": 76,
+  "global_lam": 0.1,
+  "global_accuracy": 0.413122,
+  "global_log_lik": -1.286118,
+  "mean_atypicality": 0.607086
+}
