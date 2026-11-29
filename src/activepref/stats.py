@@ -4,6 +4,10 @@
     table = compare(auc)               # H1 and H1b, Holm-adjusted
     curves = mean_curves(results)      # mean accuracy per strategy after k questions
 
+Accuracy is the primary metric. ``metric="log_lik"`` gives the same analysis on the test
+log-likelihood, a secondary metric added after the dev run and before the test run (a deviation
+from the plan): H1 and H1b are then adjusted together within that metric.
+
 Each user counts once: the five seeds of the random strategy are averaged within the user before
 anything is compared across users.
 """
@@ -21,19 +25,19 @@ PRIMARY_CONTRASTS = [
 ]
 
 
-def user_auc(results: pd.DataFrame) -> pd.DataFrame:
-    """Each user's mean test accuracy over ``k = 1..k_max``, per strategy.
+def user_auc(results: pd.DataFrame, metric: str = "accuracy") -> pd.DataFrame:
+    """Each user's mean test ``metric`` over ``k = 1..k_max``, per strategy.
 
     ``k = 0`` is left out: no question has been asked, so it is the same number for every strategy.
     """
     asked = results[results["k"] >= 1]
-    per_run = asked.groupby(["user_id", "strategy", "seed"])["accuracy"].mean()
+    per_run = asked.groupby(["user_id", "strategy", "seed"])[metric].mean()
     return per_run.groupby(["user_id", "strategy"]).mean().unstack("strategy")
 
 
-def mean_curves(results: pd.DataFrame) -> pd.DataFrame:
-    """Mean accuracy across users after each ``k``: one row per ``k``, one column per strategy."""
-    per_user = results.groupby(["user_id", "strategy", "k"])["accuracy"].mean()
+def mean_curves(results: pd.DataFrame, metric: str = "accuracy") -> pd.DataFrame:
+    """Mean ``metric`` across users after each ``k``: one row per ``k``, one column per strategy."""
+    per_user = results.groupby(["user_id", "strategy", "k"])[metric].mean()
     return per_user.groupby(["strategy", "k"]).mean().unstack("strategy")
 
 
