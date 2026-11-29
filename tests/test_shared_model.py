@@ -13,7 +13,12 @@ from activepref.synthetic import make_population
 
 K_TRUE, N_TRAIN, N_DEV, N_Q = 2, 120, 20, 50
 CFG = M.ModelConfig(seed=0, K=(1, 2), lam=(0.3, 1.0), global_lam=(1.0,))
-INPUTS = {"embeddings": "fake/e5", "split_sha256": "abc", "config": {"seed": 0}}
+INPUTS = {
+    "model_version": M.MODEL_VERSION,
+    "embeddings": "fake/e5",
+    "split_sha256": "abc",
+    "config": {"seed": 0},
+}
 
 
 def _choices(pop, user: int, rows: slice) -> Choices:
@@ -90,6 +95,7 @@ def test_save_and_load(selection, tmp_path, fake_inputs):
     loaded = M.load_shared_model(out)  # the reserved key K is not overridden by the caller's meta
     np.testing.assert_array_equal(loaded.A, selection.model.A)
     np.testing.assert_array_equal(loaded.W, selection.model.W)
+    np.testing.assert_array_equal(loaded.b, selection.model.b)
     np.testing.assert_allclose(loaded.prior().cov, selection.model.prior().cov)
 
 
@@ -175,7 +181,7 @@ def test_interrupted_swap_falls_back_to_the_previous_model(selection, tmp_path, 
 def test_saved_weights_are_not_linked_to_users(selection, tmp_path, fake_inputs):
     selection.model.save(tmp_path / "m", INPUTS, {})
     with np.load(tmp_path / "m" / "model.npz") as f:
-        assert set(f) == {"A", "W"}
+        assert set(f) == {"A", "W", "b"}  # b has one value per slot, nothing per user
     W, ordered = selection.model.W, selection.fit.W  # same rows, another order
     assert not np.array_equal(W, ordered)
     np.testing.assert_array_equal(np.sort(W, axis=0), np.sort(ordered, axis=0))

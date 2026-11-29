@@ -2,16 +2,18 @@
 
     model = load_shared_model()                       # results/shared_model/, tracked in git
     prior = model.prior()                             # empirical-Bayes prior from the train weights
-    users = [u.project(model.A) for u in held_out_users("test")]
+    users = [u.project(model.A, model.b) for u in held_out_users("test")]
     results, per_user = run_experiment(users, prior, model.W)
 
 ``uv run fit-shared-model`` refits it. For every ``(K, lam)`` of ``configs/shared_model.toml`` it
-fits ``A`` and the train weights on the train users only, then scores the fit on the dev users,
+fits ``A``, the slot intercepts ``b`` and the train weights on the train users only, then scores the fit on the dev users,
 who were never seen by the fit: the prior mean (no adaptation) and the MAP estimate from each dev
 user's whole pool, both graded on the user's test comparisons. The pair with the best mean
 log-likelihood after adaptation is kept. Baselines that ignore who is answering are scored on the
-same comparisons: the response position, the response length, and a global model on the
-embeddings. Nothing from test users enters the fit, the selection or the baselines.
+same comparisons: the response position alone, the response length, and a global model on the
+embeddings. Every model, personalized or not, has the same kind of slot intercepts, so the
+comparisons between them measure what each adds on top of the position bias. Nothing from test
+users enters the fit, the selection or the baselines.
 """
 
 from __future__ import annotations
@@ -32,13 +34,16 @@ from activepref.adapt import Prior, log_likelihood, map_estimate, top1_accuracy
 from activepref.choices import Choices, HeldOutUser, held_out_users, load_choices
 from activepref.data import processed_dir
 from activepref.embeddings import embeddings_dir
-from activepref.factor_model import FactorFit, fit_factor_model, fit_linear
+from activepref.factor_model import FactorFit, LinearFit, fit_factor_model, fit_linear
 from activepref.splits import Splits, load_splits
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "configs" / "shared_model.toml"
 MODEL_DIR = ROOT / "results" / "shared_model"
 CHANCE = 0.25  # the sanity gate: every comparison has four candidates
+# Bump when the model's form or file format changes, so models saved by older code are refused.
+# 2: slot intercepts b.
+MODEL_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,7 @@ def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
     rows = col[0] + "," + col[1] + "," + col[2]
     digest = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
     return {
+        "model_version": MODEL_VERSION,
         "embeddings": f"{processed_dir().name}/{embeddings_dir().name}",
         "split_sha256": digest,
         "config": json.loads(json.dumps(asdict(cfg))),  # as it reads back from meta.json
@@ -84,7 +90,8 @@ def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
 
 @dataclass(frozen=True)
 class SharedModel:
-    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights.
+    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights;
+    ``b`` (C,) are the slot intercepts, shared by everyone and frozen for new users.
 
     The rows of ``W`` are sorted by their own values (``unlink``) and no annotator ID is stored: the
     published model describes the population of train users, not who is who. (Anyone refitting
@@ -94,6 +101,7 @@ class SharedModel:
 
     A: np.ndarray
     W: np.ndarray
+    b: np.ndarray
     prior_eps: float
 
     @property
@@ -116,7 +124,7 @@ class SharedModel:
             old.rename(out_dir)
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        np.savez(tmp / "model.npz", A=self.A, W=self.W)
+        np.savez(tmp / "model.npz", A=self.A, W=self.W, b=self.b)
         meta = {**meta, "K": self.K, "prior_eps": self.prior_eps, **inputs}
         (tmp / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
         if table is not None:
@@ -150,14 +158,18 @@ def load_shared_model(path: str | Path = MODEL_DIR, *, check: bool = True) -> Sh
     meta = json.loads((path / "meta.json").read_text())
     if check:
         for key, current in _inputs(load_splits(), load_config()).items():
-            if meta[key] != current:
+            if meta.get(key) != current:
                 raise ValueError(
                     f"{path} was fitted with another {key} than the current one. "
                     "Refit with `uv run fit-shared-model`."
                 )
     with np.load(path / "model.npz") as f:
-        model = SharedModel(f["A"], f["W"], meta["prior_eps"])
-    finite = np.isfinite(model.A).all() and np.isfinite(model.W).all()
+        if "b" not in f:
+            raise ValueError(
+                f"{path} has no slot intercepts: it predates them. Refit with `uv run fit-shared-model`."
+            )
+        model = SharedModel(f["A"], f["W"], f["b"], meta["prior_eps"])
+    finite = np.isfinite(model.A).all() and np.isfinite(model.W).all() and np.isfinite(model.b).all()
     if model.K != meta["K"] or model.W.shape[1] != model.K or not finite:
         raise ValueError(f"{path} is corrupt: A {model.A.shape}, W {model.W.shape}, K = {meta['K']}.")
     return model
@@ -169,16 +181,18 @@ def load_shared_model(path: str | Path = MODEL_DIR, *, check: bool = True) -> Sh
 
 Featurizer = Callable[[Choices], np.ndarray]
 
+# Each baseline also has slot intercepts (see fit_linear), so "position" needs no features at all.
 BASELINES: dict[str, Featurizer] = {
-    "position": lambda c: np.broadcast_to(np.eye(c.E.shape[1]), (len(c), c.E.shape[1], c.E.shape[1])),
+    "position": lambda c: np.zeros((len(c), c.E.shape[1], 0)),
     "length": lambda c: np.log(c.n_tokens)[..., None],
     "global": lambda c: c.E,
 }
 
 
-def _score(w: np.ndarray, Z: np.ndarray, chosen: np.ndarray) -> tuple[float, float]:
-    """Mean log-likelihood and top-1 accuracy of one user's test answers."""
-    return log_likelihood(w, Z, chosen) / len(chosen), float(top1_accuracy(w, Z, chosen))
+def _score(w: np.ndarray, Z: np.ndarray, chosen: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Mean log-likelihood and top-1 accuracy of one user's test answers, with slot intercepts ``b``."""
+    ll = log_likelihood(w, Z, chosen, offset=b) / len(chosen)
+    return ll, float(top1_accuracy(w, Z, chosen, offset=b))
 
 
 def score_factor(fit: FactorFit, users: list[HeldOutUser], prior_eps: float) -> pd.DataFrame:
@@ -187,14 +201,15 @@ def score_factor(fit: FactorFit, users: list[HeldOutUser], prior_eps: float) -> 
     rows = []
     for u in users:
         Z_pool, Z_test = u.pool.E @ fit.A.T, u.test.E @ fit.A.T
-        w = map_estimate(Z_pool, u.pool.chosen, prior)
-        rows.append((*_score(prior.mean, Z_test, u.test.chosen), *_score(w, Z_test, u.test.chosen)))
+        w = map_estimate(Z_pool, u.pool.chosen, prior, offset=fit.b)
+        k0, pool = _score(prior.mean, Z_test, u.test.chosen, fit.b), _score(w, Z_test, u.test.chosen, fit.b)
+        rows.append((*k0, *pool))
     return pd.DataFrame(rows, columns=["ll_k0", "acc_k0", "ll_pool", "acc_pool"])
 
 
-def score_linear(theta: np.ndarray, featurize: Featurizer, users: list[HeldOutUser]) -> pd.DataFrame:
+def score_linear(fit: LinearFit, featurize: Featurizer, users: list[HeldOutUser]) -> pd.DataFrame:
     """Per dev user: test log-likelihood and accuracy of one model shared by everybody."""
-    rows = [_score(theta, featurize(u.test), u.test.chosen) for u in users]
+    rows = [_score(fit.theta, featurize(u.test), u.test.chosen, fit.b) for u in users]
     return pd.DataFrame(rows, columns=["ll_k0", "acc_k0"])
 
 
@@ -255,15 +270,15 @@ def select(
                 best = (stats["ll_pool"], K, lam, fit)
     for name, featurize in BASELINES.items():
         for lam in cfg.global_lam if name == "global" else (1e-3,):
-            theta, info = fit_linear(featurize(train), train.chosen, lam, tol=cfg.tol_shared, **opts)
-            stats = summarize(score_linear(theta, featurize, dev_users))
-            rows.append({"model": name, "lam": lam, **stats, **_fit_columns(info)})
-            log(f"{name:<8} lam={lam:<6g} {_line(stats)}  ({_status(info)})")
+            lin = fit_linear(featurize(train), train.chosen, lam, tol=cfg.tol_shared, **opts)
+            stats = summarize(score_linear(lin, featurize, dev_users))
+            rows.append({"model": name, "lam": lam, **stats, **_fit_columns(lin.info)})
+            log(f"{name:<8} lam={lam:<6g} {_line(stats)}  ({_status(lin.info)})")
     if best is None:
         raise RuntimeError("No factor model converged; raise max_iter or check the data.")
     _, K, lam, fit = best
     _warn_on_edge(cfg, lam, log)
-    model = SharedModel(fit.A, unlink(fit.W), cfg.prior_eps)
+    model = SharedModel(fit.A, unlink(fit.W), fit.b, cfg.prior_eps)
     return Selection(model, lam, fit, pd.DataFrame(rows))
 
 
@@ -311,9 +326,11 @@ def fit_and_save(
         "fit": asdict(sel.fit.info),
         "n_train_comparisons": len(train),
         "n_dev_users": len(dev_users),
+        "b": sel.model.b.tolist(),
     }
     sel.model.save(out_dir, _inputs(splits, cfg), meta, sel.table)
-    print(f"Chose K = {sel.model.K}, lam = {sel.lam:g}. Saved to {out_dir}.")
+    print(f"Chose K = {sel.model.K}, lam = {sel.lam:g}, slot intercepts b = {np.round(sel.model.b, 3)}.")
+    print(f"Saved to {out_dir}.")
     return sel
 
 

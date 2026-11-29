@@ -22,10 +22,11 @@ class SyntheticPopulation:
     W: np.ndarray  # (n_users, K) true weights
     E: np.ndarray  # (n_users, n_questions, 4, d)
     chosen: np.ndarray  # (n_users, n_questions)
+    b: np.ndarray | None = None  # (n_candidates,) slot intercepts shared by every user, or none
 
     def questions(self, user: int, rows: slice = slice(None)) -> QuestionSet:
         E = self.E[user, rows]
-        return QuestionSet.from_embeddings(np.arange(self.E.shape[1])[rows], E, self.A)
+        return QuestionSet.from_embeddings(np.arange(self.E.shape[1])[rows], E, self.A, b=self.b)
 
     def user(self, user: int, n_pool: int) -> UserData:
         """The user's first ``n_pool`` questions as their pool, the rest as their test set."""
@@ -46,8 +47,13 @@ def make_population(
     K: int = 4,
     d: int = 32,
     n_candidates: int = 4,
+    b: np.ndarray | None = None,
 ) -> SyntheticPopulation:
-    """Draw users, questions and answers. Each user gets their own questions, as in the real data."""
+    """Draw users, questions and answers. Each user gets their own questions, as in the real data.
+
+    ``b`` (n_candidates,) adds a slot intercept shared by everyone, like the position bias of the
+    real data. With ``b=None`` the draws are the same as before it existed.
+    """
     A = rng.standard_normal((K, d))  # with unit-norm embeddings, each feature has variance about 1
     root = rng.standard_normal((K, K)) / np.sqrt(K)
     population = Prior(rng.standard_normal(K), root @ root.T + 0.1 * np.eye(K))
@@ -56,6 +62,6 @@ def make_population(
     E /= np.linalg.norm(E, axis=-1, keepdims=True)
     chosen = np.empty((n_users, n_questions), dtype=np.intp)
     for u in range(n_users):
-        p = choice_probs(W[u], E[u] @ A.T)
+        p = choice_probs(W[u], E[u] @ A.T, offset=b)
         chosen[u] = (rng.random((n_questions, 1)) > p.cumsum(axis=1)).sum(axis=1)
-    return SyntheticPopulation(A, population, W, E, chosen)
+    return SyntheticPopulation(A, population, W, E, chosen, None if b is None else np.asarray(b, float))

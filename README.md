@@ -56,15 +56,15 @@ If the format changes, bump `EMBEDDING_VERSION`, re-upload and update `HUB_REVIS
 
 ## Shared model
 
-`z = A e` and `r_u = w_uᵀ z`, fitted on the train users. `K` and the penalty are chosen on the dev users (`configs/shared_model.toml`). The fitted model is in `results/shared_model/`, so you don't need to refit it:
+`z = A e` and `r_u = b_slot + w_uᵀ z`, fitted on the train users. `b` holds one intercept per slot (the position of the response among the four), shared by every user and frozen for new users: it captures the annotators' position bias, which the embeddings cannot see. The baselines get the same intercepts, so every comparison between models measures what they add on top of position. `K` and the penalty are chosen on the dev users (`configs/shared_model.toml`). The fitted model is in `results/shared_model/`, so you don't need to refit it:
 
 ```python
 from activepref.choices import held_out_users
 from activepref.experiment import run_experiment
 from activepref.shared_model import load_shared_model
 
-model = load_shared_model()  # A (K, 1024), W (911, K) train weights, no annotator IDs stored
-users = [u.project(model.A) for u in held_out_users("test")]
+model = load_shared_model()  # A (K, 1024), W (911, K) train weights (no annotator IDs), b (4,)
+users = [u.project(model.A, model.b) for u in held_out_users("test")]
 results, per_user = run_experiment(users, model.prior(), model.W)
 ```
 

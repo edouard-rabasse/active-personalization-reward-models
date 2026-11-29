@@ -102,9 +102,46 @@ def test_fit_linear_recovers_one_user():
     Z = rng.standard_normal((5000, 4, K))
     theta = np.array([1.5, -0.5])
     chosen = (rng.random((5000, 1)) > choice_probs(theta, Z).cumsum(axis=1)).sum(axis=1)
-    est, info = fit_linear(Z, chosen, lam=1e-3, device="cpu")
-    assert info.converged
-    np.testing.assert_allclose(est, theta, atol=0.1)
+    lin = fit_linear(Z, chosen, lam=1e-3, device="cpu")
+    assert lin.info.converged
+    np.testing.assert_allclose(lin.theta, theta, atol=0.1)
+    np.testing.assert_allclose(lin.b, 0, atol=0.1)
+
+
+def test_fit_linear_recovers_slot_intercepts():
+    """Planted position bias on top of the features is found back, with mean zero."""
+    rng = np.random.default_rng(5)
+    Z = rng.standard_normal((20000, 4, K))
+    theta, b = np.array([1.0, -0.5]), np.array([0.8, 0.1, -0.3, -0.6])
+    chosen = (rng.random((20000, 1)) > choice_probs(theta, Z, offset=b).cumsum(axis=1)).sum(axis=1)
+    lin = fit_linear(Z, chosen, lam=1e-3, device="cpu")
+    assert lin.info.converged
+    np.testing.assert_allclose(lin.theta, theta, atol=0.05)
+    np.testing.assert_allclose(lin.b, b, atol=0.05)
+    assert abs(lin.b.sum()) < 1e-8
+
+
+def test_fit_linear_with_no_features_is_the_slot_frequencies():
+    """With no features the model is the log of how often each slot is chosen."""
+    rng = np.random.default_rng(6)
+    freq = np.array([0.4, 0.3, 0.2, 0.1])
+    chosen = rng.choice(4, size=20000, p=freq)
+    lin = fit_linear(np.zeros((20000, 4, 0)), chosen, lam=1e-3, device="cpu")
+    assert lin.info.converged and lin.theta.shape == (0,)
+    observed = np.log(np.bincount(chosen, minlength=4) / len(chosen))
+    np.testing.assert_allclose(lin.b, observed - observed.mean(), atol=1e-4)
+
+
+def test_factor_model_recovers_slot_intercepts():
+    """The joint fit finds a position bias shared by every user, and it improves held-out fit."""
+    b = np.array([0.7, 0.2, -0.3, -0.6])
+    biased = make_population(
+        np.random.default_rng(7), n_users=N_USERS, n_questions=N_FIT + 20, K=K, d=16, b=b
+    )
+    E, chosen, user = _flat(biased, slice(0, N_FIT))
+    fit = fit_factor_model(E, chosen, user, K, lam=1.0, device="cpu")
+    assert fit.info.converged
+    np.testing.assert_allclose(fit.b, b - b.mean(), atol=0.1)
 
 
 def _quadratic(target: torch.Tensor):
