@@ -79,6 +79,38 @@ def test_fisher_info_is_minus_the_hessian_of_the_log_likelihood():
         assert np.allclose(fisher_info(w, Z, mask).sum(axis=0), -hess, atol=1e-5)
 
 
+def test_offset_shifts_logits_and_keeps_fisher_equal_to_minus_hessian():
+    rng = np.random.default_rng(12)
+    Z, w = rng.standard_normal((6, 4, K)), rng.standard_normal(K)
+    b = np.array([0.5, 0.0, -0.2, -0.3])
+    p = choice_probs(w, Z, offset=b)
+    expected = np.exp(Z @ w + b) / np.exp(Z @ w + b).sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(p, expected)
+    np.testing.assert_allclose(choice_probs(w, Z, offset=b + 3.0), p)  # only differences matter
+    chosen = np.array([1, 2, 0, 3, 1, 2])
+    hess = _numerical_hessian(lambda v: log_likelihood(v, Z, chosen, offset=b), w)
+    assert np.allclose(fisher_info(w, Z, offset=b).sum(axis=0), -hess, atol=1e-5)
+    best = (Z @ w + b).argmax(axis=1)
+    assert top1_accuracy(w, Z, best, offset=b) == 1.0
+
+
+def test_replay_uses_the_question_set_offsets():
+    """With a strong position bias, MAP must account for it: ignoring it biases the estimate."""
+    b = np.array([1.5, 0.0, -0.5, -1.0])
+    biased = make_population(np.random.default_rng(13), n_users=201, n_questions=400, K=K, b=b)
+    prior = Prior.from_weights(biased.W[:200])
+    u = 200
+    with_b = biased.questions(u)
+    without_b = QuestionSet(with_b.ids, with_b.Z, with_b.mask)
+    w_true = biased.W[u]
+    err_b = np.linalg.norm(map_estimate(with_b.Z, biased.chosen[u], prior, offset=with_b.offset) - w_true)
+    err_0 = np.linalg.norm(map_estimate(without_b.Z, biased.chosen[u], prior) - w_true)
+    assert err_b < err_0
+    result = run_replay(with_b, LabelOracle(biased.chosen[u]), prior, d_optimal, k_max=5)
+    expected = map_estimate(with_b.Z[result.asked], result.answers, prior, offset=with_b.offset[result.asked])
+    np.testing.assert_allclose(result.W[-1], expected, atol=1e-6)
+
+
 def test_pairwise_d_optimal_gain_matches_closed_form():
     # With two candidates, I_q = p(1-p) d d^T and the gain is log(1 + p(1-p) d^T Lambda^-1 d).
     rng = np.random.default_rng(3)

@@ -15,6 +15,11 @@ every eligible user of the group. Two kinds of output:
 - ``data/selection/<group>/``, not tracked, holds the per-user tables, which contain annotator IDs.
 
 Use ``--group dev`` while developing. The test users are meant to be run once.
+
+``--variant slots`` runs the same experiment with the shared model that has slot intercepts
+(``results/shared_model_slots/``), a second analysis added after the plan. Its outputs go to
+``results/selection_slots/<group>/`` and ``data/selection_slots/<group>/``, so the pre-specified
+results in ``results/selection/`` are never overwritten.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import pandas as pd
 from activepref.choices import held_out_users
 from activepref.data import data_dir
 from activepref.experiment import run_experiment, selector_agreement
-from activepref.shared_model import load_shared_model
+from activepref.shared_model import VARIANTS, load_shared_model
 from activepref.stats import compare, mean_curves, user_auc
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -76,7 +81,7 @@ def analyze(results: pd.DataFrame, label_noise: float) -> tuple[pd.DataFrame, pd
 
 
 def plot_curves(
-    curves: pd.DataFrame, reference: dict[str, float], n_users: int, group: str, out: Path
+    curves: pd.DataFrame, reference: dict[str, float], n_users: int, group: str, out: Path, note: str = ""
 ) -> None:
     """Accuracy and log-likelihood against the number of questions, on clean answers."""
     import matplotlib
@@ -115,7 +120,7 @@ def plot_curves(
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=5, frameon=False, fontsize=9.5, labelcolor=ink)
     fig.suptitle(
-        f"{group.capitalize()} users (n = {n_users}), clean answers",
+        f"{group.capitalize()} users (n = {n_users}), clean answers{note}",
         x=0.01,
         ha="left",
         fontsize=10,
@@ -127,12 +132,17 @@ def plot_curves(
     plt.close(fig)
 
 
-def run(group: str, seed: int = 0) -> dict[str, pd.DataFrame | dict]:
+def output_name(variant: str) -> str:
+    """The results folder of a variant: ``selection`` for the model of the plan."""
+    return "selection" if variant == "base" else f"selection_{variant}"
+
+
+def run(group: str, seed: int = 0, variant: str = "base") -> dict[str, pd.DataFrame | dict]:
     """Replay every strategy on the eligible users of ``group`` and write the outputs."""
-    model = load_shared_model()
+    model = load_shared_model(variant=variant)
     prior = model.prior()
-    users = [u.project(model.A) for u in held_out_users(group)]
-    private = data_dir() / "selection" / group
+    users = [u.project(model.A, model.b) for u in held_out_users(group)]
+    private = data_dir() / output_name(variant) / group
     private.mkdir(parents=True, exist_ok=True)
     parts: dict[str, list[pd.DataFrame]] = {"curves": [], "tests": [], "descriptive": []}
     summary = {"group": group, "n_users": len(users), "K": model.K, "seed": seed}
@@ -151,12 +161,15 @@ def run(group: str, seed: int = 0) -> dict[str, pd.DataFrame | dict]:
     )
     tables = {key: pd.concat(value, ignore_index=True) for key, value in parts.items()}
     tables["agreement"] = agreement.reset_index()
-    out = ROOT / "results" / "selection" / group
+    if variant != "base":
+        summary = {"variant": variant, **summary}
+    out = ROOT / "results" / output_name(variant) / group
     out.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
         table.to_csv(out / f"{name}.csv", index=False, float_format="%.6g")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    plot_curves(tables["curves"], summary["noise00"], len(users), group, out / "curves")
+    note = "" if model.b is None else ", shared model with slot intercepts"
+    plot_curves(tables["curves"], summary["noise00"], len(users), group, out / "curves", note)
     return {**tables, "summary": summary}
 
 
@@ -164,8 +177,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the selection experiment (H1, H1b, R1).")
     parser.add_argument("--group", choices=["dev", "test"], required=True)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--variant", choices=list(VARIANTS), default="base", help="slots: the second analysis"
+    )
     args = parser.parse_args()
-    out = run(args.group, args.seed)
+    out = run(args.group, args.seed, args.variant)
     pd.set_option("display.width", 200)
     pd.set_option("display.max_columns", 30)
     print(json.dumps(out["summary"], indent=2))

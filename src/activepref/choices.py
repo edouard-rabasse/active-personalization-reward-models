@@ -94,11 +94,12 @@ class HeldOutUser:
     pool: Choices
     test: Choices
 
-    def project(self, A: np.ndarray) -> UserData:
-        """The user in the format of ``activepref.experiment``, with features ``Z = E A^T``."""
+    def project(self, A: np.ndarray, b: np.ndarray | None = None) -> UserData:
+        """The user in the format of ``activepref.experiment``, with features ``Z = E A^T`` and the
+        shared model's slot intercepts ``b`` (C,) as logit offsets (none if omitted)."""
 
         def questions(c: Choices) -> QuestionSet:
-            return QuestionSet.from_embeddings(c.comparison_id, c.E, A)
+            return QuestionSet.from_embeddings(c.comparison_id, c.E, A, b=b)
 
         return UserData(
             self.user_id, questions(self.pool), self.pool.chosen, questions(self.test), self.test.chosen

@@ -23,11 +23,13 @@ from activepref.adapt import Prior, choice_probs, fisher_info, map_estimate, pos
 
 @dataclass(frozen=True)
 class QuestionSet:
-    """A set of comparisons: ``ids`` (n,), features ``Z`` (n, C, K) and ``mask`` (n, C)."""
+    """A set of comparisons: ``ids`` (n,), features ``Z`` (n, C, K), ``mask`` (n, C) and the fixed
+    logit ``offset`` (n, C) of each candidate (the shared slot intercepts; zero when omitted)."""
 
     ids: np.ndarray
     Z: np.ndarray
     mask: np.ndarray
+    offset: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         mask = np.asarray(self.mask, dtype=bool)
@@ -36,19 +38,32 @@ class QuestionSet:
             raise ValueError(f"Inconsistent shapes: ids {len(self.ids)}, Z {Z.shape}, mask {mask.shape}.")
         if not np.isfinite(Z).all():
             raise ValueError("Non-finite features on candidates that the mask says exist.")
+        offset = np.zeros(mask.shape) if self.offset is None else self.offset
+        offset = np.broadcast_to(np.asarray(offset, dtype=np.float64), mask.shape)
+        if not np.isfinite(offset).all():
+            raise ValueError("Non-finite offsets.")
+        object.__setattr__(self, "offset", offset)
         object.__setattr__(self, "ids", np.asarray(self.ids))
         object.__setattr__(self, "Z", Z)
         object.__setattr__(self, "mask", mask)
 
     @classmethod
     def from_embeddings(
-        cls, ids: np.ndarray, E: np.ndarray, A: np.ndarray, mask: np.ndarray | None = None
+        cls,
+        ids: np.ndarray,
+        E: np.ndarray,
+        A: np.ndarray,
+        mask: np.ndarray | None = None,
+        b: np.ndarray | None = None,
     ) -> QuestionSet:
-        """Project embeddings ``E`` (n, C, d) with the shared matrix ``A`` (K, d): ``Z = E A^T``."""
+        """Project embeddings ``E`` (n, C, d) with the shared matrix ``A`` (K, d): ``Z = E A^T``.
+
+        ``b`` (C,) are the shared model's slot intercepts, the same for every comparison.
+        """
         E = np.asarray(E)
         mask = np.ones(E.shape[:2], dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
         E = np.where(mask[..., None], E, 0).astype(np.float64)  # embeddings are stored as float16
-        return cls(ids, E @ np.asarray(A, dtype=np.float64).T, mask)
+        return cls(ids, E @ np.asarray(A, dtype=np.float64).T, mask, b)
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -111,12 +126,14 @@ def random(state: ReplayState, rng: np.random.Generator) -> np.ndarray:
 
 def uncertainty(state: ReplayState, rng: np.random.Generator) -> np.ndarray:
     """Entropy of the predicted choice under the current estimate."""
-    return _entropy(choice_probs(state.w_hat, state.questions.Z, state.questions.mask))
+    q = state.questions
+    return _entropy(choice_probs(state.w_hat, q.Z, q.mask, q.offset))
 
 
 def d_optimal(state: ReplayState, rng: np.random.Generator) -> np.ndarray:
     """``log det(Lambda_k + I_q(w_hat))``: how much asking ``q`` shrinks the posterior on ``w``."""
-    info = fisher_info(state.w_hat, state.questions.Z, state.questions.mask)
+    q = state.questions
+    info = fisher_info(state.w_hat, q.Z, q.mask, q.offset)
     return np.linalg.slogdet(state.precision + info)[1]
 
 
@@ -131,14 +148,15 @@ def mutual_information(n_samples: int = 256) -> Strategy:
         noise = rng.standard_normal((n_samples, len(state.w_hat)))
         chol = np.linalg.cholesky(state.precision)  # precision = L L^T, so cov = L^-T L^-1
         samples = state.w_hat + np.linalg.solve(chol.T, noise.T).T
-        return bald(choice_probs(samples, state.questions.Z, state.questions.mask))
+        q = state.questions
+        return bald(choice_probs(samples, q.Z, q.mask, q.offset))
 
     return score
 
 
 def disagreement_scores(W_train: np.ndarray, questions: QuestionSet) -> np.ndarray:
     """``D(q)`` for each question: how split the train users are, each voting through the model."""
-    return bald(choice_probs(W_train, questions.Z, questions.mask))
+    return bald(choice_probs(W_train, questions.Z, questions.mask, questions.offset))
 
 
 def fixed_questionnaire(scores: np.ndarray) -> Strategy:
@@ -212,8 +230,8 @@ def run_replay(
         asked.append(index)
         answers.append(answer)
         asked_mask[index] = True
-        Z, mask = questions.Z[asked], questions.mask[asked]
-        w_hat = map_estimate(Z, np.array(answers), prior, mask, w0=w_hat)
-        precision = posterior_precision(w_hat, Z, prior, mask)  # all past terms at the new estimate
+        Z, mask, offset = questions.Z[asked], questions.mask[asked], questions.offset[asked]
+        w_hat = map_estimate(Z, np.array(answers), prior, mask, offset=offset, w0=w_hat)
+        precision = posterior_precision(w_hat, Z, prior, mask, offset)  # all past terms at the new estimate
         W.append(w_hat)
     return ReplayResult(np.array(asked), np.array(answers), np.stack(W))
