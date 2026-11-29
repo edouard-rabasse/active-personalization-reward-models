@@ -75,7 +75,8 @@ def mean_log_lik(W: np.ndarray, questions: QuestionSet, chosen: np.ndarray) -> n
     probability on it. Guessing uniformly among four candidates gives ``log(1/4) = -1.386``.
     """
     W = np.atleast_2d(W)
-    return np.array([log_likelihood(w, questions.Z, chosen, questions.mask) for w in W]) / len(questions)
+    args = (questions.Z, chosen, questions.mask, questions.offset)
+    return np.array([log_likelihood(w, *args) for w in W]) / len(questions)
 
 
 def _rng(seed: int, user_id: str, *stream: int) -> np.random.Generator:
@@ -120,14 +121,16 @@ def run_experiment(
             for s in range(n_random_seeds if name == RANDOM else 1):
                 rng = _rng(seed, user.user_id, 1, s)
                 replay = run_replay(user.pool, LabelOracle(pool_chosen), prior, strategy, k_max, rng)
-                accuracy = top1_accuracy(replay.W, user.test.Z, user.test_chosen, user.test.mask)
+                accuracy = top1_accuracy(
+                    replay.W, user.test.Z, user.test_chosen, user.test.mask, user.test.offset
+                )
                 log_lik = mean_log_lik(replay.W, user.test, user.test_chosen)
                 asked = [None, *user.pool.ids[replay.asked].tolist()]
                 rows += [
                     (user.user_id, name, s, k, accuracy[k], log_lik[k], asked[k]) for k in range(k_max + 1)
                 ]
-        w_oracle = map_estimate(user.pool.Z, pool_chosen, prior, user.pool.mask)
-        test = (user.test.Z, user.test_chosen, user.test.mask)
+        w_oracle = map_estimate(user.pool.Z, pool_chosen, prior, user.pool.mask, offset=user.pool.offset)
+        test = (user.test.Z, user.test_chosen, user.test.mask, user.test.offset)
         user_rows.append(
             (
                 user.user_id,

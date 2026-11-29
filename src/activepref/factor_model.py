@@ -1,11 +1,18 @@
 """Fitting the shared factor model on the train users (Section 3.2 of the plan).
 
-A candidate with embedding ``e`` gets features ``z = A e`` (``A`` of shape ``(K, d)``) and user ``u``
-gives it reward ``w_u . z``. The user picks one of the ``C`` candidates of a comparison with
-probability ``softmax(w_u . z_j)`` (multinomial logit). ``fit_factor_model`` fits ``A`` and every
-train ``w_u`` jointly by penalized maximum likelihood:
+A candidate with embedding ``e`` in slot ``j`` gets features ``z = A e`` (``A`` of shape ``(K, d)``)
+and user ``u`` gives it reward ``b_j + w_u . z``. The user picks one of the ``C`` candidates of a
+comparison with probability ``softmax(b_j + w_u . z_j)`` (multinomial logit). ``fit_factor_model``
+fits ``A`` and every train ``w_u`` jointly by penalized maximum likelihood, and the slot intercepts
+``b`` too when asked to (``slot_intercepts=True``; they are zero otherwise, the model of the plan):
 
     minimize  sum_i -log p(chosen_i) + lam / 2 * (||A||^2 + ||w_bar||^2 + sum_u ||w_u - w_bar||^2)
+
+The slot intercepts ``b`` (one per position of the candidate in the comparison) capture the position
+bias of the annotators, which the embeddings cannot see: an embedding does not depend on where its
+response was shown. They are shared by every user, not penalized, and frozen for new users, so a
+personalized model and a model that ignores who is answering both start from the same position
+bias. Only differences between the ``b_j`` matter; they are returned with mean zero.
 
 A user with few comparisons is shrunk towards the shared mean ``w_bar`` rather than towards zero.
 Every parameter is penalized, so the optimum is finite: scaling ``A`` up and all the weights down by
@@ -16,7 +23,8 @@ that favors few factors and penalizes what users share less than how they differ
 The problem is not convex; L-BFGS starts from the principal directions of the embeddings and stops
 at a local optimum. ``FitInfo.converged`` is False if it ran out of iterations.
 
-``fit_linear`` is the convex single-model case, used for the global model and the baselines.
+``fit_linear`` is the convex single-model case, used for the global model and the baselines. It fits
+the same slot intercepts under the same option.
 
 Choice probabilities only depend on differences between the candidates of a comparison, so the
 embeddings are centered within each comparison before fitting. The fitted ``A`` still applies to
@@ -46,7 +54,8 @@ class FitInfo:
 
 @dataclass(frozen=True)
 class FactorFit:
-    """``A`` (K, d), applied to raw embeddings, and the train weights ``W`` (n_users, K).
+    """``A`` (K, d), applied to raw embeddings, the train weights ``W`` (n_users, K) and the slot
+    intercepts ``b`` (C,), shared by everyone.
 
     The basis is fixed after fitting: the rows of ``A`` are orthonormal and ordered by how much the
     train users' weights vary along them (the covariance of ``W`` is diagonal, decreasing).
@@ -54,6 +63,16 @@ class FactorFit:
 
     A: np.ndarray
     W: np.ndarray
+    b: np.ndarray
+    info: FitInfo
+
+
+@dataclass(frozen=True)
+class LinearFit:
+    """One model for everybody: ``theta`` (p,), applied to raw features, and slot intercepts ``b`` (C,)."""
+
+    theta: np.ndarray
+    b: np.ndarray
     info: FitInfo
 
 
@@ -79,7 +98,9 @@ def _features(E: np.ndarray, device: str | None) -> tuple[torch.Tensor, float]:
     X = np.array(E, dtype=np.float64)  # one copy, then everything in place: E can be large
     X -= X.mean(axis=1, keepdims=True)
     rms = np.sqrt(np.einsum("ncd,ncd->", X, X) / (X.shape[0] * X.shape[1]))
-    if rms == 0:
+    if X.shape[-1] == 0:
+        rms = 1.0  # no features: a model of the slot intercepts alone
+    elif rms == 0:
         raise ValueError("All candidates of every comparison are identical.")
     X = (X / rms).astype(np.float32)
     if device is None:
@@ -90,6 +111,8 @@ def _features(E: np.ndarray, device: str | None) -> tuple[torch.Tensor, float]:
 
 def _row_norms(g: torch.Tensor) -> torch.Tensor:
     """L2 norm of each vector of a gradient: the whole of a 1-d tensor, each row of a 2-d one."""
+    if g.numel() == 0:  # an empty parameter (a model with no features) is always converged
+        return g.new_zeros(1)
     return g.reshape(-1, g.shape[-1]).norm(dim=1)
 
 
@@ -179,6 +202,7 @@ def fit_factor_model(
     tol: float = 1e-3,
     tol_shared: float = 1e-4,
     device: str | None = None,
+    slot_intercepts: bool = False,
 ) -> FactorFit:
     """Fit ``A`` and the weights of every train user.
 
@@ -186,7 +210,8 @@ def fit_factor_model(
     of the chosen candidate. ``user`` (n,): index in ``0..n_users-1`` of the user who answered.
     ``tol`` is the stopping tolerance of each user's weights and ``tol_shared`` that of ``A`` and
     ``w_bar`` (see ``_minimize``). A user's weights are fitted from few answers, and float32 noise
-    in the features limits how small their gradient can get.
+    in the features limits how small their gradient can get. With ``slot_intercepts``, the intercepts
+    ``b`` are fitted too; otherwise they stay at zero and the model is ``softmax(w_u . z_j)``.
     """
     E, chosen, user = np.asarray(E), np.asarray(chosen), np.asarray(user)
     _check(E, chosen)
@@ -203,18 +228,30 @@ def fit_factor_model(
     A = _principal_directions(X, K).requires_grad_()
     w_bar = torch.zeros(K, dtype=torch.float64, device=dev, requires_grad=True)
     D = (0.01 * torch.randn(n_users, K, dtype=torch.float64, device=dev)).requires_grad_()
+    b = torch.zeros(X.shape[1], dtype=torch.float64, device=dev, requires_grad=slot_intercepts)
 
     def objective() -> torch.Tensor:
-        logits = torch.einsum("nck,nk->nc", (X @ A.float().T).double(), w_bar + D[u])
+        logits = torch.einsum("nck,nk->nc", (X @ A.float().T).double(), w_bar + D[u]) + b
         nll = torch.nn.functional.cross_entropy(logits, y, reduction="sum")
         penalty = A.square().sum() + w_bar.square().sum() + D.square().sum()
         return (nll + lam / 2 * penalty) / n
 
-    blocks = [(1.0, tol_shared), (1.0, tol_shared), ((n / (counts + lam))[:, None], tol)]
-    info = _minimize([A, w_bar, D], objective, max_iter, blocks)
+    params, blocks = (
+        [A, w_bar, D],
+        [(1.0, tol_shared), (1.0, tol_shared), ((n / (counts + lam))[:, None], tol)],
+    )
+    if slot_intercepts:
+        params, blocks = [*params, b], [*blocks, (1.0, tol_shared)]
+    info = _minimize(params, objective, max_iter, blocks)
     W = (w_bar + D).detach().cpu().numpy() * scale
     A, W = fix_basis(A.detach().cpu().numpy(), W)
-    return FactorFit(A, W, info)
+    return FactorFit(A, W, _centered(b), info)
+
+
+def _centered(b: torch.Tensor) -> np.ndarray:
+    """Slot intercepts with mean zero (adding a constant to every logit changes no probability)."""
+    b = b.detach().cpu().numpy()
+    return b - b.mean()
 
 
 def fit_linear(
@@ -225,22 +262,27 @@ def fit_linear(
     max_iter: int = 10_000,
     tol: float = 1e-4,
     device: str | None = None,
-) -> tuple[np.ndarray, FitInfo]:
-    """One weight vector ``theta`` for everybody: ``p_j = softmax(theta . x_j)``, L2 penalty ``lam``.
+    slot_intercepts: bool = False,
+) -> LinearFit:
+    """One model for everybody: ``p_j = softmax(b_j + theta . x_j)``, L2 penalty ``lam`` on ``theta``.
 
-    ``X`` (n, C, p) are the candidates' features. As in ``fit_factor_model``, they are centered and
-    scaled to unit RMS for the fit, and ``lam`` is in those units; ``theta`` (p,) applies to raw
-    features. Returns ``theta`` and the fit summary.
+    ``X`` (n, C, p) are the candidates' features (``p = 0`` fits the slot intercepts alone). As in
+    ``fit_factor_model``, they are centered and scaled to unit RMS for the fit, and ``lam`` is in
+    those units; ``theta`` (p,) applies to raw features. ``b`` is not penalized, and stays at zero
+    without ``slot_intercepts``.
     """
     X, chosen = np.asarray(X), np.asarray(chosen)
     _check(X, chosen)
     Xt, scale = _features(X, device)
     y = torch.tensor(chosen, dtype=torch.long, device=Xt.device)
     theta = torch.zeros(X.shape[-1], dtype=torch.float64, device=Xt.device, requires_grad=True)
+    b = torch.zeros(X.shape[1], dtype=torch.float64, device=Xt.device, requires_grad=slot_intercepts)
 
     def objective() -> torch.Tensor:
-        nll = torch.nn.functional.cross_entropy((Xt @ theta.float()).double(), y, reduction="sum")
+        logits = (Xt @ theta.float()).double() + b
+        nll = torch.nn.functional.cross_entropy(logits, y, reduction="sum")
         return (nll + lam / 2 * theta.square().sum()) / len(y)
 
-    info = _minimize([theta], objective, max_iter, [(1.0, tol)])
-    return theta.detach().cpu().numpy() * scale, info
+    params = [theta, b] if slot_intercepts else [theta]
+    info = _minimize(params, objective, max_iter, [(1.0, tol)] * len(params))
+    return LinearFit(theta.detach().cpu().numpy() * scale, _centered(b), info)

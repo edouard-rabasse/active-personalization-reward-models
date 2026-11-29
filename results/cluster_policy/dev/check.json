@@ -1,0 +1,15 @@
+{
+  "group": "dev",
+  "k": 2,
+  "cluster_sizes": [
+    536,
+    375
+  ],
+  "train_users_A": 536,
+  "train_users_B": 375,
+  "distance_A_B_in_prior_sd": 1.5944,
+  "users_scored": 76,
+  "users_in_A": 42,
+  "users_in_B": 34,
+  "users_in_other_clusters": 0
+}

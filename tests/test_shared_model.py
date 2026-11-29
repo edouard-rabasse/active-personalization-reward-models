@@ -13,7 +13,11 @@ from activepref.synthetic import make_population
 
 K_TRUE, N_TRAIN, N_DEV, N_Q = 2, 120, 20, 50
 CFG = M.ModelConfig(seed=0, K=(1, 2), lam=(0.3, 1.0), global_lam=(1.0,))
-INPUTS = {"embeddings": "fake/e5", "split_sha256": "abc", "config": {"seed": 0}}
+INPUTS = {
+    "embeddings": "fake/e5",
+    "split_sha256": "abc",
+    "config": {"seed": 0},
+}
 
 
 def _choices(pop, user: int, rows: slice) -> Choices:
@@ -52,7 +56,7 @@ def selection(data):
 def test_every_candidate_is_scored(selection):
     t = selection.table
     assert len(t[t["model"] == "factor"]) == len(CFG.K) * len(CFG.lam)
-    assert set(t["model"]) == {"factor", *M.BASELINES}
+    assert set(t["model"]) == {"factor", *M.baselines(False)}
     assert t["converged"].all()
 
 
@@ -80,7 +84,7 @@ def test_sanity_gate_rejects_chance(selection):
 def fake_inputs(monkeypatch):
     """Model checks against INPUTS instead of rebuilding the real split."""
     monkeypatch.setattr(M, "load_splits", lambda: None)
-    monkeypatch.setattr(M, "load_config", lambda: CFG)
+    monkeypatch.setattr(M, "load_config", lambda *path: CFG)
     monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
 
 
@@ -90,6 +94,7 @@ def test_save_and_load(selection, tmp_path, fake_inputs):
     loaded = M.load_shared_model(out)  # the reserved key K is not overridden by the caller's meta
     np.testing.assert_array_equal(loaded.A, selection.model.A)
     np.testing.assert_array_equal(loaded.W, selection.model.W)
+    np.testing.assert_array_equal(loaded.b, selection.model.b)
     np.testing.assert_allclose(loaded.prior().cov, selection.model.prior().cov)
 
 
@@ -158,7 +163,7 @@ def test_real_inputs_survive_a_save(selection, tmp_path, monkeypatch):
     comps = pd.DataFrame({"comparison_id": ["a"], "group": ["train"], "role": [pd.NA]}, dtype="string")
     splits = S.Splits(pd.DataFrame(), comps)
     monkeypatch.setattr(M, "load_splits", lambda: splits)
-    monkeypatch.setattr(M, "load_config", lambda: CFG)
+    monkeypatch.setattr(M, "load_config", lambda *path: CFG)
     selection.model.save(tmp_path / "m", M._inputs(splits, CFG), {})
     assert M.load_shared_model(tmp_path / "m").K == selection.model.K
 
@@ -175,9 +180,71 @@ def test_interrupted_swap_falls_back_to_the_previous_model(selection, tmp_path, 
 def test_saved_weights_are_not_linked_to_users(selection, tmp_path, fake_inputs):
     selection.model.save(tmp_path / "m", INPUTS, {})
     with np.load(tmp_path / "m" / "model.npz") as f:
-        assert set(f) == {"A", "W"}
+        assert set(f) == {"A", "W"}  # nothing per user; the slots variant adds b, one value per slot
     W, ordered = selection.model.W, selection.fit.W  # same rows, another order
     assert not np.array_equal(W, ordered)
     np.testing.assert_array_equal(np.sort(W, axis=0), np.sort(ordered, axis=0))
     assert np.all(np.diff(W[:, 0]) >= 0)  # the order comes from the values alone
     np.testing.assert_array_equal(M.unlink(ordered[::-1]), W)
+
+
+# --------------------------------------------------------------------------------------------------
+# The slots variant: the same model with slot intercepts, kept apart from the model of the plan
+# --------------------------------------------------------------------------------------------------
+
+CFG_SLOTS = dataclasses.replace(CFG, slot_intercepts=True)
+
+
+def test_the_two_variants_have_separate_configs_and_folders():
+    (base_cfg, base_dir), (slots_cfg, slots_dir) = M.VARIANTS["base"], M.VARIANTS["slots"]
+    assert base_dir != slots_dir and base_cfg != slots_cfg
+    base, slots = M.load_config(base_cfg), M.load_config(slots_cfg)
+    assert not base.slot_intercepts and slots.slot_intercepts
+    assert dataclasses.replace(slots, slot_intercepts=False) == base  # nothing else differs
+
+
+def test_the_option_does_not_change_the_fingerprint_of_the_base_model(monkeypatch):
+    # Models saved before the option existed have no such key in their config, and must still load.
+    splits = S.Splits(
+        annotators=pd.DataFrame(),
+        comparisons=pd.DataFrame({"comparison_id": ["a"], "group": ["train"], "role": [pd.NA]}),
+    )
+    monkeypatch.setattr(M, "processed_dir", lambda: M.ROOT / "p")
+    monkeypatch.setattr(M, "embeddings_dir", lambda: M.ROOT / "e")
+    assert "slot_intercepts" not in M._inputs(splits, CFG)["config"]
+    assert M._inputs(splits, CFG_SLOTS)["config"]["slot_intercepts"] is True
+
+
+def test_slots_variant_fits_saves_and_loads_the_intercepts(tmp_path, monkeypatch):
+    b = np.array([0.8, 0.2, -0.4, -0.6])
+    rng = np.random.default_rng(3)
+    pop = make_population(rng, n_users=N_TRAIN + N_DEV, n_questions=N_Q, K=K_TRUE, d=16, b=b)
+    train = _concat([_choices(pop, u, slice(None)) for u in range(N_TRAIN)])
+    dev = [
+        HeldOutUser(f"u{u:03d}", _choices(pop, u, slice(0, 25)), _choices(pop, u, slice(25, None)))
+        for u in range(N_TRAIN, N_TRAIN + N_DEV)
+    ]
+    quiet = {"device": "cpu", "log": lambda _: None}
+    with_b, without = M.select(train, dev, CFG_SLOTS, **quiet), M.select(train, dev, CFG, **quiet)
+    assert without.model.b is None
+    np.testing.assert_allclose(with_b.model.b, b - b.mean(), atol=0.15)
+
+    def best(sel, column="ll_pool"):
+        return sel.table.loc[sel.table["model"] == "factor", column].max()
+
+    assert best(with_b) > best(without)  # the data has a position bias, so modelling it helps
+    # Every baseline of the slots variant has the intercepts, so "position" alone already beats chance.
+    position = with_b.table[with_b.table["model"] == "position"].iloc[0]
+    assert position["acc_k0"] > M.CHANCE + 0.05
+
+    monkeypatch.setattr(M, "load_splits", lambda: None)
+    monkeypatch.setattr(M, "load_config", lambda *path: CFG_SLOTS)
+    monkeypatch.setattr(M, "_inputs", lambda splits, cfg: INPUTS)
+    with_b.model.save(tmp_path / "m", INPUTS, {})
+    with np.load(tmp_path / "m" / "model.npz") as f:
+        assert set(f) == {"A", "W", "b"}
+    np.testing.assert_array_equal(M.load_shared_model(tmp_path / "m").b, with_b.model.b)
+    # A model without intercepts cannot stand in for the slots variant.
+    without.model.save(tmp_path / "plain", INPUTS, {})
+    with pytest.raises(ValueError, match="no slot intercepts"):
+        M.load_shared_model(tmp_path / "plain")

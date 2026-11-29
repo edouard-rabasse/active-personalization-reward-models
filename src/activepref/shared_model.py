@@ -2,16 +2,28 @@
 
     model = load_shared_model()                       # results/shared_model/, tracked in git
     prior = model.prior()                             # empirical-Bayes prior from the train weights
-    users = [u.project(model.A) for u in held_out_users("test")]
+    users = [u.project(model.A, model.b) for u in held_out_users("test")]
     results, per_user = run_experiment(users, prior, model.W)
 
+There are two variants, each with its own config and its own saved model:
+
+- ``base`` (``configs/shared_model.toml``, ``results/shared_model/``): the model of the pre-analysis
+  plan, ``r = w_u . z``. Every pre-specified analysis uses it.
+- ``slots`` (``configs/shared_model_slots.toml``, ``results/shared_model_slots/``): the same model
+  with slot intercepts, ``r = b_j + w_u . z``. A second analysis, added after the plan.
+
+``load_shared_model(variant="slots")`` and ``uv run fit-shared-model --variant slots`` select it.
+
 ``uv run fit-shared-model`` refits it. For every ``(K, lam)`` of ``configs/shared_model.toml`` it
-fits ``A`` and the train weights on the train users only, then scores the fit on the dev users,
+fits ``A``, the train weights (and the slot intercepts ``b`` in the ``slots`` variant) on the train
+users only, then scores the fit on the dev users,
 who were never seen by the fit: the prior mean (no adaptation) and the MAP estimate from each dev
 user's whole pool, both graded on the user's test comparisons. The pair with the best mean
 log-likelihood after adaptation is kept. Baselines that ignore who is answering are scored on the
-same comparisons: the response position, the response length, and a global model on the
-embeddings. Nothing from test users enters the fit, the selection or the baselines.
+same comparisons: the response position alone, the response length, and a global model on the
+embeddings. In the ``slots`` variant every model, personalized or not, has the same kind of slot
+intercepts, so the comparisons between them measure what each adds on top of the position bias.
+Nothing from test users enters the fit, the selection or the baselines.
 """
 
 from __future__ import annotations
@@ -32,13 +44,18 @@ from activepref.adapt import Prior, log_likelihood, map_estimate, top1_accuracy
 from activepref.choices import Choices, HeldOutUser, held_out_users, load_choices
 from activepref.data import processed_dir
 from activepref.embeddings import embeddings_dir
-from activepref.factor_model import FactorFit, fit_factor_model, fit_linear
+from activepref.factor_model import FactorFit, LinearFit, fit_factor_model, fit_linear
 from activepref.splits import Splits, load_splits
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "configs" / "shared_model.toml"
 MODEL_DIR = ROOT / "results" / "shared_model"
 CHANCE = 0.25  # the sanity gate: every comparison has four candidates
+# variant -> (config file, folder of the saved model). ``base`` is the model of the plan.
+VARIANTS = {
+    "base": (CONFIG_PATH, MODEL_DIR),
+    "slots": (ROOT / "configs" / "shared_model_slots.toml", ROOT / "results" / "shared_model_slots"),
+}
 
 
 @dataclass(frozen=True)
@@ -52,6 +69,7 @@ class ModelConfig:
     max_iter: int = 10_000
     tol: float = 1e-3
     tol_shared: float = 1e-4
+    slot_intercepts: bool = False  # fit one intercept per slot, shared by everyone (the slots variant)
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> ModelConfig:
@@ -70,10 +88,13 @@ def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
     col = [c[k].astype("string").fillna("") for k in ("comparison_id", "group", "role")]
     rows = col[0] + "," + col[1] + "," + col[2]
     digest = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+    config = json.loads(json.dumps(asdict(cfg)))  # as it reads back from meta.json
+    if not cfg.slot_intercepts:
+        del config["slot_intercepts"]  # so that models saved before the option existed still match
     return {
         "embeddings": f"{processed_dir().name}/{embeddings_dir().name}",
         "split_sha256": digest,
-        "config": json.loads(json.dumps(asdict(cfg))),  # as it reads back from meta.json
+        "config": config,
     }
 
 
@@ -84,7 +105,9 @@ def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
 
 @dataclass(frozen=True)
 class SharedModel:
-    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights.
+    """``A`` (K, d) maps raw embeddings to features; ``W`` (n_train, K) holds the train weights;
+    ``b`` (C,) are the slot intercepts, shared by everyone and frozen for new users, or ``None`` for
+    a model without them (the ``base`` variant).
 
     The rows of ``W`` are sorted by their own values (``unlink``) and no annotator ID is stored: the
     published model describes the population of train users, not who is who. (Anyone refitting
@@ -94,6 +117,7 @@ class SharedModel:
 
     A: np.ndarray
     W: np.ndarray
+    b: np.ndarray | None
     prior_eps: float
 
     @property
@@ -116,7 +140,8 @@ class SharedModel:
             old.rename(out_dir)
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        np.savez(tmp / "model.npz", A=self.A, W=self.W)
+        arrays = {"A": self.A, "W": self.W} | ({} if self.b is None else {"b": self.b})
+        np.savez(tmp / "model.npz", **arrays)
         meta = {**meta, "K": self.K, "prior_eps": self.prior_eps, **inputs}
         (tmp / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
         if table is not None:
@@ -138,26 +163,32 @@ def _sibling(path: Path, suffix: str) -> Path:
     return path.with_name(path.name + suffix)
 
 
-def load_shared_model(path: str | Path = MODEL_DIR, *, check: bool = True) -> SharedModel:
-    """The saved model.
+def load_shared_model(
+    path: str | Path | None = None, *, variant: str = "base", check: bool = True
+) -> SharedModel:
+    """The saved model of ``variant`` (``base``, the model of the plan, or ``slots``).
 
     With ``check`` (the default), raises if it was fitted on other embeddings, another split or
-    another ``configs/shared_model.toml``; this rebuilds the split, which takes a few seconds.
+    another config than the variant's; this rebuilds the split, which takes a few seconds.
     """
-    path = Path(path)
+    config_path, default_dir = VARIANTS[variant]
+    cfg = load_config(config_path)
+    path = Path(default_dir if path is None else path)
     if not path.exists() and _sibling(path, ".old").exists():  # a save was interrupted mid-swap
         path = _sibling(path, ".old")
     meta = json.loads((path / "meta.json").read_text())
     if check:
-        for key, current in _inputs(load_splits(), load_config()).items():
-            if meta[key] != current:
+        for key, current in _inputs(load_splits(), cfg).items():
+            if meta.get(key) != current:
                 raise ValueError(
                     f"{path} was fitted with another {key} than the current one. "
-                    "Refit with `uv run fit-shared-model`."
+                    f"Refit with `uv run fit-shared-model --variant {variant}`."
                 )
     with np.load(path / "model.npz") as f:
-        model = SharedModel(f["A"], f["W"], meta["prior_eps"])
-    finite = np.isfinite(model.A).all() and np.isfinite(model.W).all()
+        if cfg.slot_intercepts and "b" not in f:
+            raise ValueError(f"{path} has no slot intercepts, but the {variant} variant needs them.")
+        model = SharedModel(f["A"], f["W"], f.get("b"), meta["prior_eps"])
+    finite = all(np.isfinite(x).all() for x in (model.A, model.W, model.b) if x is not None)
     if model.K != meta["K"] or model.W.shape[1] != model.K or not finite:
         raise ValueError(f"{path} is corrupt: A {model.A.shape}, W {model.W.shape}, K = {meta['K']}.")
     return model
@@ -169,16 +200,25 @@ def load_shared_model(path: str | Path = MODEL_DIR, *, check: bool = True) -> Sh
 
 Featurizer = Callable[[Choices], np.ndarray]
 
-BASELINES: dict[str, Featurizer] = {
-    "position": lambda c: np.broadcast_to(np.eye(c.E.shape[1]), (len(c), c.E.shape[1], c.E.shape[1])),
-    "length": lambda c: np.log(c.n_tokens)[..., None],
-    "global": lambda c: c.E,
-}
+
+def baselines(slot_intercepts: bool) -> dict[str, Featurizer]:
+    """The features of each baseline. With slot intercepts every baseline has them (see
+    ``fit_linear``), so "position" needs no features at all; without, it is one weight per slot."""
+
+    def one_hot(c: Choices) -> np.ndarray:
+        return np.broadcast_to(np.eye(c.E.shape[1]), (len(c), c.E.shape[1], c.E.shape[1]))
+
+    return {
+        "position": (lambda c: np.zeros((len(c), c.E.shape[1], 0))) if slot_intercepts else one_hot,
+        "length": lambda c: np.log(c.n_tokens)[..., None],
+        "global": lambda c: c.E,
+    }
 
 
-def _score(w: np.ndarray, Z: np.ndarray, chosen: np.ndarray) -> tuple[float, float]:
-    """Mean log-likelihood and top-1 accuracy of one user's test answers."""
-    return log_likelihood(w, Z, chosen) / len(chosen), float(top1_accuracy(w, Z, chosen))
+def _score(w: np.ndarray, Z: np.ndarray, chosen: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Mean log-likelihood and top-1 accuracy of one user's test answers, with slot intercepts ``b``."""
+    ll = log_likelihood(w, Z, chosen, offset=b) / len(chosen)
+    return ll, float(top1_accuracy(w, Z, chosen, offset=b))
 
 
 def score_factor(fit: FactorFit, users: list[HeldOutUser], prior_eps: float) -> pd.DataFrame:
@@ -187,14 +227,15 @@ def score_factor(fit: FactorFit, users: list[HeldOutUser], prior_eps: float) -> 
     rows = []
     for u in users:
         Z_pool, Z_test = u.pool.E @ fit.A.T, u.test.E @ fit.A.T
-        w = map_estimate(Z_pool, u.pool.chosen, prior)
-        rows.append((*_score(prior.mean, Z_test, u.test.chosen), *_score(w, Z_test, u.test.chosen)))
+        w = map_estimate(Z_pool, u.pool.chosen, prior, offset=fit.b)
+        k0, pool = _score(prior.mean, Z_test, u.test.chosen, fit.b), _score(w, Z_test, u.test.chosen, fit.b)
+        rows.append((*k0, *pool))
     return pd.DataFrame(rows, columns=["ll_k0", "acc_k0", "ll_pool", "acc_pool"])
 
 
-def score_linear(theta: np.ndarray, featurize: Featurizer, users: list[HeldOutUser]) -> pd.DataFrame:
+def score_linear(fit: LinearFit, featurize: Featurizer, users: list[HeldOutUser]) -> pd.DataFrame:
     """Per dev user: test log-likelihood and accuracy of one model shared by everybody."""
-    rows = [_score(theta, featurize(u.test), u.test.chosen) for u in users]
+    rows = [_score(fit.theta, featurize(u.test), u.test.chosen, fit.b) for u in users]
     return pd.DataFrame(rows, columns=["ll_k0", "acc_k0"])
 
 
@@ -244,6 +285,7 @@ def select(
                 seed=cfg.seed,
                 tol=cfg.tol,
                 tol_shared=cfg.tol_shared,
+                slot_intercepts=cfg.slot_intercepts,
                 **opts,
             )
             stats = summarize(score_factor(fit, dev_users, cfg.prior_eps))
@@ -253,17 +295,24 @@ def select(
                 continue  # never hand over a fit that did not reach an optimum
             if best is None or stats["ll_pool"] > best[0]:  # ties keep the smaller K and lam
                 best = (stats["ll_pool"], K, lam, fit)
-    for name, featurize in BASELINES.items():
+    for name, featurize in baselines(cfg.slot_intercepts).items():
         for lam in cfg.global_lam if name == "global" else (1e-3,):
-            theta, info = fit_linear(featurize(train), train.chosen, lam, tol=cfg.tol_shared, **opts)
-            stats = summarize(score_linear(theta, featurize, dev_users))
-            rows.append({"model": name, "lam": lam, **stats, **_fit_columns(info)})
-            log(f"{name:<8} lam={lam:<6g} {_line(stats)}  ({_status(info)})")
+            lin = fit_linear(
+                featurize(train),
+                train.chosen,
+                lam,
+                tol=cfg.tol_shared,
+                slot_intercepts=cfg.slot_intercepts,
+                **opts,
+            )
+            stats = summarize(score_linear(lin, featurize, dev_users))
+            rows.append({"model": name, "lam": lam, **stats, **_fit_columns(lin.info)})
+            log(f"{name:<8} lam={lam:<6g} {_line(stats)}  ({_status(lin.info)})")
     if best is None:
         raise RuntimeError("No factor model converged; raise max_iter or check the data.")
     _, K, lam, fit = best
     _warn_on_edge(cfg, lam, log)
-    model = SharedModel(fit.A, unlink(fit.W), cfg.prior_eps)
+    model = SharedModel(fit.A, unlink(fit.W), fit.b if cfg.slot_intercepts else None, cfg.prior_eps)
     return Selection(model, lam, fit, pd.DataFrame(rows))
 
 
@@ -295,9 +344,14 @@ def check_sanity_gate(table: pd.DataFrame, K: int, lam: float) -> None:
 
 
 def fit_and_save(
-    out_dir: Path = MODEL_DIR, cfg: ModelConfig | None = None, device: str | None = None
+    out_dir: Path | None = None,
+    cfg: ModelConfig | None = None,
+    device: str | None = None,
+    variant: str = "base",
 ) -> Selection:
-    cfg = cfg or load_config()
+    config_path, default_dir = VARIANTS[variant]
+    cfg = cfg or load_config(config_path)
+    out_dir = default_dir if out_dir is None else out_dir
     splits = load_splits()
     train = load_choices("train", splits=splits)
     dev_users = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits)
@@ -312,18 +366,25 @@ def fit_and_save(
         "n_train_comparisons": len(train),
         "n_dev_users": len(dev_users),
     }
+    if sel.model.b is not None:
+        meta["b"] = sel.model.b.tolist()
     sel.model.save(out_dir, _inputs(splits, cfg), meta, sel.table)
     print(f"Chose K = {sel.model.K}, lam = {sel.lam:g}. Saved to {out_dir}.")
+    if sel.model.b is not None:
+        print(f"Slot intercepts b = {np.round(sel.model.b, 3)}.")
     return sel
 
 
 def main() -> None:
     """``uv run fit-shared-model``: choose K and lam on dev, save the model to results/shared_model/."""
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("--out", type=Path, default=MODEL_DIR)
+    parser.add_argument(
+        "--variant", choices=list(VARIANTS), default="base", help="slots adds slot intercepts"
+    )
+    parser.add_argument("--out", type=Path, default=None, help="default: the variant's folder in results/")
     parser.add_argument("--device", default=None, help="cpu or cuda (default: cuda if available)")
     args = parser.parse_args()
-    fit_and_save(args.out, device=args.device)
+    fit_and_save(args.out, device=args.device, variant=args.variant)
 
 
 if __name__ == "__main__":

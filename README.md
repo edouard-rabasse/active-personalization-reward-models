@@ -64,11 +64,34 @@ from activepref.experiment import run_experiment
 from activepref.shared_model import load_shared_model
 
 model = load_shared_model()  # A (K, 1024), W (911, K) train weights, no annotator IDs stored
-users = [u.project(model.A) for u in held_out_users("test")]
+users = [u.project(model.A, model.b) for u in held_out_users("test")]
 results, per_user = run_experiment(users, model.prior(), model.W)
 ```
 
 `uv run fit-shared-model` refits it (about 15 min on a GPU) and rewrites `results/shared_model/`, including `selection.csv` with the dev scores of every `(K, lam)` and of the baselines. `load_shared_model` refuses a model fitted on other embeddings, another split or another config; refit after changing the fitting code.
+
+### Second variant: slot intercepts
+
+Annotators favor some slots (the position of a response among the four), and an embedding does not depend on where its response was shown. The `slots` variant adds one intercept per slot, `r_u = b_slot + w_uᵀ z`. `b` is fitted on the train users, shared by everyone and frozen for new users. Its baselines get the same intercepts, so each comparison measures what a model adds on top of position.
+
+This is a second analysis, added after the pre-analysis plan. It has its own config (`configs/shared_model_slots.toml`) and its own folders, and never replaces the model above:
+
+```python
+model = load_shared_model(variant="slots")  # results/shared_model_slots/, with model.b (4,)
+```
+
+`uv run fit-shared-model --variant slots` refits it.
+
+## Selection experiment
+
+```bash
+uv run run-selection --group dev                    # the model of the plan -> results/selection/dev/
+uv run run-selection --group dev --variant slots    # with slot intercepts  -> results/selection_slots/dev/
+```
+
+Each run replays the five strategies on the eligible users of the group, on clean pool answers and with 10% and 20% of them flipped (R1). It writes the mean curves, the H1 and H1b tests (Holm-adjusted within each metric), the descriptive contrasts, the D-optimal against mutual-information agreement and a figure. Top-1 accuracy is the primary metric; the log-likelihood is a secondary metric added before the test run. Per-user tables contain annotator IDs and go to `data/`, which git ignores.
+
+Use `--group dev` while developing; `--group test` is meant to be run once per variant.
 
 ## Tests and lint
 

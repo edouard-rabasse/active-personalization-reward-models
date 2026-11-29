@@ -1,0 +1,25 @@
+{
+  "variant": "slots",
+  "group": "dev",
+  "n_users": 76,
+  "K": 8,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.442956,
+    "oracle": 0.456277,
+    "no_adaptation_log_lik": -1.261687,
+    "oracle_log_lik": -1.240413
+  },
+  "noise10": {
+    "no_adaptation": 0.442956,
+    "oracle": 0.453758,
+    "no_adaptation_log_lik": -1.261687,
+    "oracle_log_lik": -1.242385
+  },
+  "noise20": {
+    "no_adaptation": 0.442956,
+    "oracle": 0.4504,
+    "no_adaptation_log_lik": -1.261687,
+    "oracle_log_lik": -1.247345
+  }
+}
