@@ -1,0 +1,13 @@
+metric,gain_of,term,coef,se_hc3,ci_low,ci_high,p_value,n_users
+accuracy,"D-optimal, k = 10",intercept,0.0883782,0.0399477,0.00849722,0.161547,0.0269426,76
+accuracy,"D-optimal, k = 10",atypicality (per 10 points),-0.0146649,0.00608715,-0.0257596,-0.00266061,0.0159897,76
+accuracy,"D-optimal, k = 10",country: united states (vs india),0.0137857,0.0122364,-0.0104004,0.0371858,0.259904,76
+accuracy,whole pool,intercept,0.0965858,0.0508703,-0.00027542,0.183785,0.0576082,76
+accuracy,whole pool,atypicality (per 10 points),-0.0158072,0.00789757,-0.0292848,-0.000477643,0.0453362,76
+accuracy,whole pool,country: united states (vs india),0.0160532,0.0140744,-0.0116946,0.0426652,0.254039,76
+log_lik,"D-optimal, k = 10",intercept,0.083612,0.0326979,0.0139456,0.138959,0.0105547,76
+log_lik,"D-optimal, k = 10",atypicality (per 10 points),-0.0117746,0.00512852,-0.0205671,-0.00115228,0.0216809,76
+log_lik,"D-optimal, k = 10",country: united states (vs india),0.00185746,0.00929331,-0.0154168,0.0200761,0.841582,76
+log_lik,whole pool,intercept,0.0700505,0.0438267,-0.0264175,0.138865,0.109965,76
+log_lik,whole pool,atypicality (per 10 points),-0.00910919,0.00690037,-0.0201453,0.00598721,0.186801,76
+log_lik,whole pool,country: united states (vs india),0.00602028,0.0106999,-0.0134732,0.0271916,0.573675,76

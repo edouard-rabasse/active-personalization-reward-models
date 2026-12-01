@@ -1,0 +1,15 @@
+{
+  "group": "test",
+  "n_users": 161,
+  "global_lam": 0.1,
+  "global_accuracy": 0.411622,
+  "global_log_lik": -1.278147,
+  "mean_atypicality": 0.588823,
+  "atypicality_sd": 0.098515,
+  "spearman_atypicality_gain": {
+    "gain_accuracy_d_optimal": 0.0001,
+    "gain_accuracy_pool": -0.0301,
+    "gain_log_lik_d_optimal": -0.091,
+    "gain_log_lik_pool": -0.1056
+  }
+}
