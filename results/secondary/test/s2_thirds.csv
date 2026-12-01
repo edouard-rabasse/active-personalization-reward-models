@@ -1,0 +1,4 @@
+third,n_users,atypicality,global_accuracy,gain_accuracy_d_optimal,gain_accuracy_pool,gain_log_lik_d_optimal,gain_log_lik_pool
+least atypical,54,0.47789,0.451259,0.0123161,0.0128933,0.0198368,0.0286623
+middle,53,0.594921,0.431131,0.00222077,0.00656925,0.0158338,0.0220639
+most atypical,54,0.693769,0.352837,0.0122093,0.00580931,0.00836041,0.0133056
