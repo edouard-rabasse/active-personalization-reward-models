@@ -6,7 +6,7 @@ import pytest
 
 from activepref.choices import Choices, HeldOutUser
 from activepref.factor_model import LinearFit
-from activepref.secondary import KS, s1_table, score_global
+from activepref.secondary import KS, ols, s1_table, s2_frame, s2_table, score_global, tercile_means
 
 USERS = [f"u{i}" for i in range(30)]
 
@@ -74,3 +74,69 @@ def test_score_global_uses_the_test_side_for_scores_and_the_pool_for_atypicality
     assert scores["global_accuracy"][0] == pytest.approx(0.75)
     assert scores["atypicality"][0] == pytest.approx(0.75)  # wrong on 75% of the pool
     assert scores["global_log_lik"][0] < 0
+
+
+# --------------------------------------------------------------------------------------------------
+# S2
+# --------------------------------------------------------------------------------------------------
+
+
+def test_ols_recovers_coefficients_and_gives_sensible_robust_errors():
+    rng = np.random.default_rng(0)
+    X = np.column_stack([np.ones(4000), rng.standard_normal(4000), rng.integers(0, 2, 4000)])
+    y = X @ np.array([0.5, -2.0, 1.0]) + rng.standard_normal(4000) * (1 + X[:, 2])  # noisier when x2 = 1
+    beta, se = ols(y, X)
+    np.testing.assert_allclose(beta, [0.5, -2.0, 1.0], atol=0.1)
+    assert (se > 0).all() and abs(beta[1] + 2.0) < 4 * se[1]
+    # With equal noise everywhere, HC3 agrees with the classical standard error.
+    y2 = X @ np.array([0.5, -2.0, 1.0]) + rng.standard_normal(4000)
+    beta2, se2 = ols(y2, X)
+    classical = np.sqrt(np.diag(np.linalg.inv(X.T @ X)) * np.var(y2 - X @ beta2, ddof=3))
+    np.testing.assert_allclose(se2, classical, rtol=0.1)
+
+
+def test_s2_frame_takes_gains_at_k_10_over_the_global_model():
+    results, per_user, global_scores = _results(0.01)
+    frame = s2_frame(results, per_user, global_scores.assign(atypicality=0.6)).set_index("user_id")
+    g = global_scores.set_index("user_id")
+    base = per_user.set_index("user_id")["no_adaptation"]
+    for u in USERS[:5]:
+        assert frame.loc[u, "gain_accuracy_d_optimal"] == pytest.approx(
+            base[u] + 0.1 - g.loc[u, "global_accuracy"]
+        )
+        assert frame.loc[u, "gain_accuracy_pool"] == pytest.approx(
+            base[u] + 0.2 - g.loc[u, "global_accuracy"]
+        )
+        assert frame.loc[u, "gain_log_lik_d_optimal"] == pytest.approx(-1.2 - g.loc[u, "global_log_lik"])
+
+
+def test_s2_table_finds_a_planted_effect_of_atypicality_and_none_of_country():
+    rng = np.random.default_rng(1)
+    n = 300
+    atypicality = rng.uniform(0.4, 0.8, n)
+    frame = pd.DataFrame(
+        {
+            "user_id": [f"u{i}" for i in range(n)],
+            "atypicality": atypicality,
+            "country": rng.choice(["india", "united states"], n, p=[0.6, 0.4]),
+            "global_accuracy": 1 - atypicality,
+        }
+    )
+    frame.loc[0:2, "country"] = "elsewhere"  # too few users: dropped
+    noise = rng.normal(0, 0.02, (n, 4))
+    for j, name in enumerate(["accuracy_d_optimal", "accuracy_pool", "log_lik_d_optimal", "log_lik_pool"]):
+        frame[f"gain_{name}"] = 0.05 * (atypicality * 10) - 0.3 + noise[:, j]  # +0.05 per 10 points
+    table = s2_table(frame, n_boot=300).set_index(["metric", "gain_of", "term"])
+    assert (table["n_users"] == n - 3).all() and len(table) == 4 * 3
+    for key in [("accuracy", "D-optimal, k = 10"), ("log_lik", "whole pool")]:
+        slope = table.loc[(*key, "atypicality (per 10 points)")]
+        assert slope["coef"] == pytest.approx(0.05, abs=0.005) and slope["p_value"] < 1e-6
+        assert slope["ci_low"] < 0.05 < slope["ci_high"]
+        country = table.loc[(*key, "country: united states (vs india)")]
+        assert abs(country["coef"]) < 0.01 and country["p_value"] > 0.01
+    thirds = tercile_means(frame)
+    assert (
+        list(thirds["third"]) == ["least atypical", "middle", "most atypical"]
+        and thirds["n_users"].sum() == n
+    )
+    assert thirds["gain_accuracy_d_optimal"].is_monotonic_increasing
