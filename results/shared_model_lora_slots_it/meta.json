@@ -1,0 +1,50 @@
+{
+  "lam": 20.0,
+  "fit": {
+    "loss": 1.2154177071555714,
+    "n_iter": 400,
+    "grad_ratio": 0.6682966497349052,
+    "converged": true
+  },
+  "n_train_comparisons": 26810,
+  "n_dev_users": 47,
+  "b": [
+    0.24087540943215485,
+    0.007123418891731448,
+    -0.1240045516316019,
+    -0.12399427669228438
+  ],
+  "K": 16,
+  "prior_eps": 1e-06,
+  "embeddings": "lora-qwen05-r16-k8-slots_it-30d0bd822f77-ca-97343c7f-v1-e1_it",
+  "split_sha256": "f18f8ff7b0a905e84d2891af4d7af708c4b277016906807c3fea33cf3e28a25d",
+  "config": {
+    "seed": 0,
+    "K": [
+      4,
+      8,
+      16
+    ],
+    "lam": [
+      3.0,
+      5.0,
+      10.0,
+      20.0,
+      30.0
+    ],
+    "global_lam": [
+      0.01,
+      0.03,
+      0.1,
+      0.3,
+      1.0
+    ],
+    "dev_min_per_side": 1,
+    "prior_eps": 1e-06,
+    "max_iter": 10000,
+    "tol": 0.001,
+    "tol_shared": 0.0001,
+    "slot_intercepts": true,
+    "encoder": "lora"
+  }
+}

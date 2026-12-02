@@ -1,0 +1,13 @@
+label_noise,metric,hypothesis,strategy,reference,mean_strategy,mean_reference,n_users,mean_diff,ci_low,ci_high,p_value,p_holm,reject
+0,accuracy,H1,d_optimal,random,0.376414,0.377156,35,-0.000741765,-0.0068748,0.00568942,0.500918,0.500918,False
+0,accuracy,H1b,d_optimal,disagreement,0.376414,0.376833,35,-0.000419231,-0.00118468,0.00033596,0.248864,0.497728,False
+0,log_lik,H1,d_optimal,random,-1.30366,-1.30763,35,0.00396928,-0.000929444,0.00942291,0.532903,1,False
+0,log_lik,H1b,d_optimal,disagreement,-1.30366,-1.30362,35,-4.40647e-05,-0.000319537,0.000167077,0.571646,1,False
+0.1,accuracy,H1,d_optimal,random,0.378164,0.377259,35,0.000904794,-0.00544032,0.00759947,0.736607,1,False
+0.1,accuracy,H1b,d_optimal,disagreement,0.378164,0.378206,35,-4.26329e-05,-0.000818069,0.000746923,0.753684,1,False
+0.1,log_lik,H1,d_optimal,random,-1.30464,-1.3079,35,0.00326001,-0.0015068,0.00860254,0.587558,1,False
+0.1,log_lik,H1b,d_optimal,disagreement,-1.30464,-1.30455,35,-8.63701e-05,-0.000367871,0.00013472,0.734325,1,False
+0.2,accuracy,H1,d_optimal,random,0.375992,0.377397,35,-0.00140491,-0.00717899,0.00493157,0.227662,0.337614,False
+0.2,accuracy,H1b,d_optimal,disagreement,0.375992,0.376523,35,-0.000530689,-0.00154314,0.00020261,0.168807,0.337614,False
+0.2,log_lik,H1,d_optimal,random,-1.30693,-1.30901,35,0.00207891,-0.00295001,0.00758026,0.839788,1,False
+0.2,log_lik,H1b,d_optimal,disagreement,-1.30693,-1.30697,35,4.0286e-05,-0.000182484,0.000320248,0.624195,1,False

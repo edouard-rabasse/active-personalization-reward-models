@@ -1,0 +1,24 @@
+{
+  "group": "test",
+  "n_users": 60,
+  "K": 8,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.450643,
+    "oracle": 0.445327,
+    "no_adaptation_log_lik": -1.206873,
+    "oracle_log_lik": -1.197507
+  },
+  "noise10": {
+    "no_adaptation": 0.450643,
+    "oracle": 0.443616,
+    "no_adaptation_log_lik": -1.206873,
+    "oracle_log_lik": -1.20229
+  },
+  "noise20": {
+    "no_adaptation": 0.450643,
+    "oracle": 0.44702,
+    "no_adaptation_log_lik": -1.206873,
+    "oracle_log_lik": -1.208314
+  }
+}

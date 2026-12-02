@@ -1,0 +1,49 @@
+{
+  "lam": 10.0,
+  "fit": {
+    "loss": 1.14558681709097,
+    "n_iter": 391,
+    "grad_ratio": 0.32199626381072605,
+    "converged": true
+  },
+  "n_train_comparisons": 25288,
+  "n_dev_users": 48,
+  "b": [
+    0.5324393398755319,
+    -0.016918792499787824,
+    -0.24958519735163853,
+    -0.26593535002410557
+  ],
+  "K": 4,
+  "prior_eps": 1e-06,
+  "embeddings": "ca-97343c7f-v1/e5-3d7cfbda-v1",
+  "split_sha256": "c249b5f1cc4b5ec9f9a70343247d4a89ddf89ccce3dd27512a71178a4762e7f1",
+  "config": {
+    "seed": 0,
+    "K": [
+      4,
+      8,
+      16
+    ],
+    "lam": [
+      3.0,
+      5.0,
+      10.0,
+      20.0,
+      30.0
+    ],
+    "global_lam": [
+      0.01,
+      0.03,
+      0.1,
+      0.3,
+      1.0
+    ],
+    "dev_min_per_side": 1,
+    "prior_eps": 1e-06,
+    "max_iter": 10000,
+    "tol": 0.001,
+    "tol_shared": 0.0001,
+    "slot_intercepts": true
+  }
+}
