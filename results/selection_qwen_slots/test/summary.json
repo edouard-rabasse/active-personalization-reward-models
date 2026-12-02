@@ -1,0 +1,25 @@
+{
+  "variant": "qwen_slots",
+  "group": "test",
+  "n_users": 161,
+  "K": 4,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.450621,
+    "oracle": 0.462613,
+    "no_adaptation_log_lik": -1.255145,
+    "oracle_log_lik": -1.231245
+  },
+  "noise10": {
+    "no_adaptation": 0.450621,
+    "oracle": 0.457006,
+    "no_adaptation_log_lik": -1.255145,
+    "oracle_log_lik": -1.233555
+  },
+  "noise20": {
+    "no_adaptation": 0.450621,
+    "oracle": 0.454033,
+    "no_adaptation_log_lik": -1.255145,
+    "oracle_log_lik": -1.239506
+  }
+}

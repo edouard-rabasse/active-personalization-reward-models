@@ -1,0 +1,25 @@
+{
+  "variant": "lora_slots",
+  "group": "dev",
+  "n_users": 35,
+  "K": 4,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.443136,
+    "oracle": 0.45653,
+    "no_adaptation_log_lik": -1.235847,
+    "oracle_log_lik": -1.226614
+  },
+  "noise10": {
+    "no_adaptation": 0.443136,
+    "oracle": 0.458981,
+    "no_adaptation_log_lik": -1.235847,
+    "oracle_log_lik": -1.228768
+  },
+  "noise20": {
+    "no_adaptation": 0.443136,
+    "oracle": 0.457263,
+    "no_adaptation_log_lik": -1.235847,
+    "oracle_log_lik": -1.230367
+  }
+}

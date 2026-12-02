@@ -93,6 +93,39 @@ Each run replays the five strategies on the eligible users of the group, on clea
 
 Use `--group dev` while developing; `--group test` is meant to be run once per variant.
 
+## Other languages (R2)
+
+`ACTIVEPREF_LANG=<lang>` runs any command on that language's split instead of the English one, with everything else unchanged. Every output folder gets the suffix `_<lang>`, so the languages never mix:
+
+```bash
+ACTIVEPREF_LANG=fr uv run fit-shared-model --variant slots          # -> results/shared_model_slots_fr/
+ACTIVEPREF_LANG=fr uv run run-selection --group dev --variant slots # -> results/selection_slots_fr/dev/
+```
+
+## Fine-tuned encoder (LoRA)
+
+A second encoder in place of e5: Qwen2.5-0.5B-Instruct with LoRA adapters (Hu et al., 2022), trained for one epoch on the train users' choices with the shared model's loss, then frozen. Each candidate is read out at the last token of its chat-template text (896 dimensions), cut at 512 tokens like e5. `configs/lora.toml` holds every training choice. Frozen Qwen without the adapter is the control: it separates what the training adds from what the backbone brings.
+
+Training and encoding need a GPU (for English, about 2 h of training and 40 min of encoding on a 24 GB GPU). Adapters and Qwen caches go to `data/lora/`, or to `$ACTIVEPREF_LORA_DIR`. The fitted models and the selection results are in `results/`, so you don't need to rerun anything to read them.
+
+```bash
+uv run train-lora                                  # train users only -> data/lora/<tag>/
+uv run encode-lora --encoder lora                  # Qwen + adapter; --encoder qwen for the frozen control
+uv run fit-shared-model --variant lora             # also lora_slots, qwen, qwen_slots; K and lam chosen on dev
+uv run run-selection --group dev --variant lora    # -> results/selection_lora/dev/
+uv run compare-encoders --group dev                # e5, frozen Qwen and LoRA side by side -> results/encoders/dev/
+```
+
+As with e5, `--group test` is run once per variant. Under `ACTIVEPREF_LANG`, each language gets its own adapter, trained on its own train users with the English settings. `scripts/lora_pipeline.sh <lang> <variants...>` chains these stages on dev on a Slurm cluster and resumes where it stopped. [docs/lora_handoff.md](docs/lora_handoff.md) records the design, the runs and the deviations from the plan.
+
+The report's LoRA tables are built from the files in `results/`:
+
+```bash
+uv run python scripts/lora_tables.py   # -> report/tables/tab_lora.tex and tab_lora_r2.tex
+```
+
+The script also prints the Holm correction across every encoder-by-language run.
+
 ## Tests and lint
 
 ```bash

@@ -1,0 +1,25 @@
+label_noise,metric,contrast,strategy,reference,mean_strategy,mean_reference,n_users,mean_diff,ci_low,ci_high,p_value
+0,accuracy,MI vs D-optimal,mutual_information,d_optimal,0.45174,0.45157,161,0.000169462,-0.00152328,0.0017782,0.165052
+0,accuracy,MI vs random,mutual_information,random,0.45174,0.450971,161,0.000768692,-0.003711,0.00521444,0.62307
+0,accuracy,Uncertainty vs random,uncertainty,random,0.451957,0.450971,161,0.000985897,-0.00315859,0.00527534,0.703377
+0,accuracy,Disagreement vs random,disagreement,random,0.451851,0.450971,161,0.000879596,-0.00335337,0.00505307,0.487746
+0,log_lik,MI vs D-optimal,mutual_information,d_optimal,-1.24905,-1.24803,161,-0.00101666,-0.0036397,0.000892445,0.862338
+0,log_lik,MI vs random,mutual_information,random,-1.24905,-1.24921,161,0.000162921,-0.0064649,0.00673069,0.789066
+0,log_lik,Uncertainty vs random,uncertainty,random,-1.25527,-1.24921,161,-0.00605926,-0.0114419,-0.000771816,0.0871483
+0,log_lik,Disagreement vs random,disagreement,random,-1.24777,-1.24921,161,0.00143852,-0.0046997,0.00775819,0.448039
+0.1,accuracy,MI vs D-optimal,mutual_information,d_optimal,0.449922,0.449572,161,0.000350548,-0.00104752,0.0017148,0.288405
+0.1,accuracy,MI vs random,mutual_information,random,0.449922,0.449,161,0.000921924,-0.00347222,0.00531315,0.575229
+0.1,accuracy,Uncertainty vs random,uncertainty,random,0.449839,0.449,161,0.000838602,-0.00314572,0.00478626,0.494774
+0.1,accuracy,Disagreement vs random,disagreement,random,0.449267,0.449,161,0.000266898,-0.00412867,0.00455348,0.602146
+0.1,log_lik,MI vs D-optimal,mutual_information,d_optimal,-1.2518,-1.25077,161,-0.0010293,-0.00368151,0.0011622,0.762411
+0.1,log_lik,MI vs random,mutual_information,random,-1.2518,-1.25175,161,-5.40869e-05,-0.00751697,0.00712444,0.646772
+0.1,log_lik,Uncertainty vs random,uncertainty,random,-1.25339,-1.25175,161,-0.00163886,-0.00721064,0.00378749,0.921345
+0.1,log_lik,Disagreement vs random,disagreement,random,-1.25155,-1.25175,161,0.000199477,-0.00709516,0.00726626,0.428101
+0.2,accuracy,MI vs D-optimal,mutual_information,d_optimal,0.448623,0.448644,161,-2.15267e-05,-0.00208537,0.00187211,0.574216
+0.2,accuracy,MI vs random,mutual_information,random,0.448623,0.448088,161,0.000535016,-0.0044402,0.00551887,0.590553
+0.2,accuracy,Uncertainty vs random,uncertainty,random,0.449517,0.448088,161,0.00142864,-0.00274222,0.00574268,0.484867
+0.2,accuracy,Disagreement vs random,disagreement,random,0.448753,0.448088,161,0.000665054,-0.00389457,0.00524899,0.528465
+0.2,log_lik,MI vs D-optimal,mutual_information,d_optimal,-1.25281,-1.25257,161,-0.000240781,-0.00279948,0.001959,0.504617
+0.2,log_lik,MI vs random,mutual_information,random,-1.25281,-1.25493,161,0.00212024,-0.0045286,0.00883501,0.552994
+0.2,log_lik,Uncertainty vs random,uncertainty,random,-1.26035,-1.25493,161,-0.00542377,-0.0113325,0.00030186,0.340696
+0.2,log_lik,Disagreement vs random,disagreement,random,-1.25145,-1.25493,161,0.0034791,-0.00284885,0.00969682,0.197512

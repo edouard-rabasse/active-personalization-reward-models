@@ -1,0 +1,25 @@
+{
+  "variant": "qwen",
+  "group": "dev",
+  "n_users": 76,
+  "K": 8,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.42584,
+    "oracle": 0.424935,
+    "no_adaptation_log_lik": -1.267979,
+    "oracle_log_lik": -1.247603
+  },
+  "noise10": {
+    "no_adaptation": 0.42584,
+    "oracle": 0.425936,
+    "no_adaptation_log_lik": -1.267979,
+    "oracle_log_lik": -1.250225
+  },
+  "noise20": {
+    "no_adaptation": 0.42584,
+    "oracle": 0.430866,
+    "no_adaptation_log_lik": -1.267979,
+    "oracle_log_lik": -1.254506
+  }
+}

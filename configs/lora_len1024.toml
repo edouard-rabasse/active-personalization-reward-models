@@ -1,0 +1,53 @@
+# LONGER TRUNCATION VARIANT of configs/lora.toml (see the end of the file).
+# LoRA reward model on Qwen2.5-0.5B-Instruct (see src/activepref/lora.py and train_lora.py, and
+# docs/lora_handoff.md). The plan says only "a LoRA fine-tuned reward model on Qwen (0.5B-1.5B)":
+# every value below is our choice, to be stated in the report. Changing anything trains a new adapter;
+# change `tag` too so the old one is kept.
+
+tag = "qwen05-r16-k8-slots-len1024"
+seed = 0
+
+# LoRA on every linear layer of the transformer; the embeddings and the final norm stay frozen.
+rank = 16
+alpha = 32
+dropout = 0.05
+target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+# Training head: the shared model's objective, z = A h, r = b_slot + (w_bar + D_u) . z, on train users
+# only. K = 8 and lam = 10 are what e5 selected (slots variant). The head is thrown away after training:
+# the refit searches K and lam again on the frozen features.
+K = 8
+lam = 10.0
+slot_intercepts = true
+
+# Optimization: 1 epoch over the train comparisons, AdamW (head and LoRA), SparseAdam (user offsets D),
+# cosine schedule with warmup, bf16 autocast, gradient checkpointing.
+epochs = 1
+batch_comparisons = 32       # effective batch: 32 comparisons = 128 sequences
+micro_batch_comparisons = 4  # per forward pass (8 needs about 16 GB free; albatros is shared)
+lr_lora = 3e-5
+lr_head = 1e-4               # A, w_bar, b
+lr_users = 1e-3              # D_u, one row per train user
+warmup = 0.03
+max_grad_norm = 1.0
+
+# Dev monitor (dev users only): every `eval_every` steps, mean per-user test log-likelihood after MAP on
+# their pool (the refit's criterion), on a fixed subset of eligible dev users with at least
+# `eval_comparisons` comparisons in total, with the current head. The best checkpoint goes to
+# `<tag>-best/`. `keep` picks the adapter handed to the encoder: "last" (the end of the epoch) or "best"
+# (early stopping after `patience` evals without improvement). We keep "last": the monitor uses the train
+# weights D_u of the head, which go stale while the features move, so it is biased against any change
+# (trial runs on 2026-12-01: it fell below step 0 within 25 steps while the train loss went down).
+# The lr values come from those trials (100 steps each, dev monitor only).
+eval_every = 200
+eval_comparisons = 2000
+patience = 3
+prior_eps = 1e-6
+keep = "last"
+
+# Variant: 1024 tokens per candidate instead of 512 (62% of the Hindi candidates exceed 512 Qwen tokens,
+# against 1.8% in English). Everything else as configs/lora.toml. Use it with
+# ACTIVEPREF_LORA_CONFIG=configs/lora_len1024.toml; the qwen and lora results go to folders suffixed
+# _len1024 (e.g. results/selection_lora_slots_hi_len1024/).
+max_length = 1024
+results_suffix = "_len1024"

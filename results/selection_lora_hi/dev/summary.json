@@ -1,0 +1,25 @@
+{
+  "variant": "lora",
+  "group": "dev",
+  "n_users": 31,
+  "K": 8,
+  "seed": 0,
+  "noise00": {
+    "no_adaptation": 0.419702,
+    "oracle": 0.420044,
+    "no_adaptation_log_lik": -1.251935,
+    "oracle_log_lik": -1.251835
+  },
+  "noise10": {
+    "no_adaptation": 0.419702,
+    "oracle": 0.423159,
+    "no_adaptation_log_lik": -1.251935,
+    "oracle_log_lik": -1.255226
+  },
+  "noise20": {
+    "no_adaptation": 0.419702,
+    "oracle": 0.412225,
+    "no_adaptation_log_lik": -1.251935,
+    "oracle_log_lik": -1.254137
+  }
+}

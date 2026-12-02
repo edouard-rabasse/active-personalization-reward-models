@@ -5,8 +5,9 @@
     data = [u.project(model.A) for u in users]         # UserData for run_experiment
 
 This module joins three sources on ``comparison_id``: the split (``activepref.splits``), the choices
-(``activepref.data``) and the e5 embeddings and token counts (``activepref.embeddings``). It does not
-depend on the language: the split's IDs say which comparisons to load. The split only keeps
+(``activepref.data``) and the embeddings and token counts (``activepref.embeddings``). The embeddings are
+e5's by default; ``encoder="qwen"`` or ``"lora"`` takes the Qwen hidden states of ``activepref.lora``
+instead (the token counts stay e5's). It does not depend on the language: the split's IDs say which comparisons to load. The split only keeps
 comparisons with four candidates, so every embedding here is finite.
 """
 
@@ -49,14 +50,22 @@ class Choices:
         return np.unique(self.annotator_id, return_inverse=True)
 
 
-def _attach(comps: pd.DataFrame) -> Choices:
+def _embeddings(ids: pd.Index, encoder: str) -> np.ndarray:
+    if encoder == "e5":
+        return load_embeddings(ids)
+    from activepref.lora import load_encoder_embeddings
+
+    return load_encoder_embeddings(ids, encoder)
+
+
+def _attach(comps: pd.DataFrame, encoder: str = "e5") -> Choices:
     """Choices, lengths and embeddings for the rows of a ``Splits.comparisons`` frame, in its order."""
     ids = pd.Index(comps["comparison_id"])
     chosen = load_comparisons(columns=["comparison_id", "chosen"]).set_index("comparison_id")["chosen"]
     chosen = chosen.reindex(ids)
     if chosen.isna().any():
         raise ValueError("Some comparisons of the split are missing from load_comparisons().")
-    E = load_embeddings(ids)
+    E = _embeddings(ids, encoder)
     tokens = load_token_counts()
     tokens = tokens[tokens["comparison_id"].isin(ids)]
     n_tokens = np.full(E.shape[:2], np.nan)
@@ -75,7 +84,9 @@ def _attach(comps: pd.DataFrame) -> Choices:
     )
 
 
-def load_choices(group: str, role: str | None = None, splits: Splits | None = None) -> Choices:
+def load_choices(
+    group: str, role: str | None = None, splits: Splits | None = None, encoder: str = "e5"
+) -> Choices:
     """Every comparison of ``group`` (``train``, ``dev`` or ``test``), or only its ``role`` side."""
     if group not in GROUPS or (role is not None and role not in ROLES):
         raise ValueError(f"Unknown group {group!r} or role {role!r}.")
@@ -83,7 +94,7 @@ def load_choices(group: str, role: str | None = None, splits: Splits | None = No
     keep = comps["group"] == group
     if role is not None:
         keep &= comps["role"] == role
-    return _attach(comps[keep])
+    return _attach(comps[keep], encoder)
 
 
 @dataclass(frozen=True)
@@ -107,7 +118,7 @@ class HeldOutUser:
 
 
 def held_out_users(
-    group: str, *, min_per_side: int | None = None, splits: Splits | None = None
+    group: str, *, min_per_side: int | None = None, splits: Splits | None = None, encoder: str = "e5"
 ) -> list[HeldOutUser]:
     """The users of ``group`` (``dev`` or ``test``), sorted by ID.
 
@@ -127,7 +138,7 @@ def held_out_users(
     comps = comps[(comps["group"] == group) & comps["annotator_id"].isin(ids)]
     # Sorted so that each user's pool, then test set, are contiguous: subsets are views, not copies.
     comps = comps.sort_values(["annotator_id", "role", "comparison_id"], ignore_index=True)
-    choices = _attach(comps)
+    choices = _attach(comps, encoder)
     n_pool = (comps["role"] == "pool").groupby(comps["annotator_id"], sort=True).sum()
     users, start = [], 0
     for user_id, size in comps.groupby("annotator_id", sort=True).size().items():

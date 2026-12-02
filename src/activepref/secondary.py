@@ -39,7 +39,15 @@ from activepref.choices import HeldOutUser, held_out_users, load_choices
 from activepref.data import data_dir
 from activepref.experiment import run_experiment
 from activepref.factor_model import LinearFit, fit_linear
-from activepref.shared_model import VARIANTS, load_config, load_shared_model, score_linear, summarize
+from activepref.shared_model import (
+    VARIANTS,
+    encoder_kwargs,
+    load_config,
+    load_shared_model,
+    score_linear,
+    summarize,
+    variant_suffix,
+)
 from activepref.splits import load_splits
 from activepref.stats import holm, paired_test
 
@@ -52,8 +60,8 @@ def fit_global(variant: str = "base", log=print) -> tuple[LinearFit, float]:
     """The global model and its penalty, chosen on the dev users among ``global_lam``."""
     cfg = load_config(VARIANTS[variant][0])
     splits = load_splits()
-    train = load_choices("train", splits=splits)
-    dev = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits)
+    train = load_choices("train", splits=splits, **encoder_kwargs(cfg))
+    dev = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits, **encoder_kwargs(cfg))
     best = None
     for lam in cfg.global_lam:
         fit = fit_linear(
@@ -204,7 +212,7 @@ def tercile_means(frame: pd.DataFrame) -> pd.DataFrame:
 def run(group: str, variant: str = "base", seed: int = 0) -> dict:
     fit, lam = fit_global(variant)
     model = load_shared_model(variant=variant)
-    users = held_out_users(group)
+    users = held_out_users(group, **encoder_kwargs(variant))
     global_scores = score_global(fit, users)
     projected = [u.project(model.A, model.b) for u in users]
     results, per_user = run_experiment(projected, model.prior(), model.W, seed=seed)
@@ -212,7 +220,7 @@ def run(group: str, variant: str = "base", seed: int = 0) -> dict:
     annotators = load_splits().annotators.rename(columns={"annotator_id": "user_id"})
     frame = s2_frame(results, per_user, global_scores).merge(annotators[["user_id", "country"]], on="user_id")
     s2, thirds = s2_table(frame, seed=seed), tercile_means(frame)
-    name = "secondary" if variant == "base" else f"secondary_{variant}"
+    name = ("secondary" if variant == "base" else f"secondary_{variant}") + variant_suffix(variant)
     out, private = ROOT / "results" / name / group, data_dir() / name / group
     out.mkdir(parents=True, exist_ok=True)
     private.mkdir(parents=True, exist_ok=True)

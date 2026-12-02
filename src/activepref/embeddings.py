@@ -172,8 +172,8 @@ def _write_atomic(path: Path, write: Callable[[Path], None]) -> None:
     os.replace(tmp, path)
 
 
-def _is_complete(out_dir: Path) -> bool:
-    return all((out_dir / f).exists() for f in CACHE_FILES)
+def _is_complete(out_dir: Path, files: Sequence[str] = CACHE_FILES) -> bool:
+    return all((out_dir / f).exists() for f in files)
 
 
 def build_spec(comps: pd.DataFrame, cands: pd.DataFrame, limit: int | None) -> dict:
@@ -234,17 +234,21 @@ def build(
     shard_size: int = 32_768,
     batch_tokens: int = 65_536,
     log: Callable[[str], None] = print,
+    cands: pd.DataFrame | None = None,
+    dim: int = DIM,
 ) -> None:
     """Encode every candidate of ``comps`` and write the cache to ``out_dir``.
 
-    ``counts`` holds the untruncated token count of each candidate, in the order of
-    ``candidate_texts(comps)``. Writes ``embeddings.npy`` of shape ``(len(comps), 4, DIM)`` with NaN for
+    ``cands`` lists the candidates in the format of ``candidate_texts`` (the default): ``row``,
+    ``cand`` and ``text``, the input of ``encode``, which returns ``dim`` values per text. ``counts``
+    holds the untruncated token count of each candidate, in the order of ``cands``. Writes
+    ``embeddings.npy`` of shape ``(len(comps), 4, dim)`` with NaN for
     missing candidates and rows in the order of ``comps``, and ``index.parquet`` with the matching
     ``comparison_id``. Shards are kept: the caller writes ``meta.json``, which marks the cache as
     complete, then removes them. Shards are trusted to come from the same inputs, which the caller
     guarantees with ``build_spec``.
     """
-    cands = candidate_texts(comps)
+    cands = candidate_texts(comps) if cands is None else cands
     if len(counts) != len(cands):
         raise ValueError(f"{len(counts)} token counts for {len(cands)} candidates")
     order = np.argsort(-counts, kind="stable")  # longest first: an out-of-memory error shows up at once
@@ -266,13 +270,13 @@ def build(
         log(f"shard {k + 1}/{len(starts)} done ({time.time() - t0:.0f}s)")
 
     E = np.lib.format.open_memmap(
-        out_dir / "embeddings.tmp.npy", mode="w+", dtype=np.float16, shape=(len(comps), N_CANDIDATES, DIM)
+        out_dir / "embeddings.tmp.npy", mode="w+", dtype=np.float16, shape=(len(comps), N_CANDIDATES, dim)
     )
     E[:] = np.nan
     rows, cand = cands["row"].to_numpy()[order], cands["cand"].to_numpy()[order]
     for k, start in enumerate(starts):
         emb = np.load(shard_dir / f"{k:05d}.npy")
-        expected = (min(shard_size, len(cands) - start), DIM)
+        expected = (min(shard_size, len(cands) - start), dim)
         if emb.shape != expected:
             raise ValueError(f"shard {k} has shape {emb.shape}, expected {expected}")
         E[rows[start : start + len(emb)], cand[start : start + len(emb)]] = emb
@@ -404,10 +408,14 @@ def load_embeddings(comparison_ids: Sequence[str], out_dir: Path | None = None) 
 
     Missing candidates are NaN; build the mask with ``~np.isnan(E[..., 0])``.
     """
-    out_dir = _complete_dir(out_dir)
+    return read_cache(_complete_dir(out_dir), comparison_ids, DIM)
+
+
+def read_cache(out_dir: Path, comparison_ids: Sequence[str], dim: int) -> np.ndarray:
+    """The rows of a finished cache (``embeddings.npy`` and ``index.parquet``) for the given IDs."""
     index = pd.Index(pd.read_parquet(out_dir / "index.parquet")["comparison_id"])
     E = np.load(out_dir / "embeddings.npy", mmap_mode="r")
-    if not index.is_unique or E.shape != (len(index), N_CANDIDATES, DIM) or E.dtype != np.float16:
+    if not index.is_unique or E.shape != (len(index), N_CANDIDATES, dim) or E.dtype != np.float16:
         raise ValueError(f"corrupt embedding cache in {out_dir}: delete it and rebuild or re-download")
     pos = index.get_indexer(pd.Index(comparison_ids))
     if (pos < 0).any():
