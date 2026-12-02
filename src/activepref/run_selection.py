@@ -19,7 +19,8 @@ Use ``--group dev`` while developing. The test users are meant to be run once.
 ``--variant slots`` runs the same experiment with the shared model that has slot intercepts
 (``results/shared_model_slots/``), a second analysis added after the plan. Its outputs go to
 ``results/selection_slots/<group>/`` and ``data/selection_slots/<group>/``, so the pre-specified
-results in ``results/selection/`` are never overwritten.
+results in ``results/selection/`` are never overwritten. The LoRA extension's variants (``lora``,
+``lora_slots``, ``qwen``, ``qwen_slots``, see ``activepref.shared_model``) work the same way.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import pandas as pd
 from activepref.choices import held_out_users
 from activepref.data import data_dir
 from activepref.experiment import run_experiment, selector_agreement
-from activepref.shared_model import VARIANTS, load_shared_model
+from activepref.shared_model import VARIANTS, encoder_kwargs, load_shared_model, variant_suffix
 from activepref.stats import compare, mean_curves, user_auc
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,15 +134,16 @@ def plot_curves(
 
 
 def output_name(variant: str) -> str:
-    """The results folder of a variant: ``selection`` for the model of the plan."""
-    return "selection" if variant == "base" else f"selection_{variant}"
+    """The results folder of a variant: ``selection`` for the model of the plan (then the suffix of
+    ``shared_model.variant_suffix``)."""
+    return ("selection" if variant == "base" else f"selection_{variant}") + variant_suffix(variant)
 
 
 def run(group: str, seed: int = 0, variant: str = "base") -> dict[str, pd.DataFrame | dict]:
     """Replay every strategy on the eligible users of ``group`` and write the outputs."""
     model = load_shared_model(variant=variant)
     prior = model.prior()
-    users = [u.project(model.A, model.b) for u in held_out_users(group)]
+    users = [u.project(model.A, model.b) for u in held_out_users(group, **encoder_kwargs(variant))]
     private = data_dir() / output_name(variant) / group
     private.mkdir(parents=True, exist_ok=True)
     parts: dict[str, list[pd.DataFrame]] = {"curves": [], "tests": [], "descriptive": []}
@@ -169,6 +171,8 @@ def run(group: str, seed: int = 0, variant: str = "base") -> dict[str, pd.DataFr
         table.to_csv(out / f"{name}.csv", index=False, float_format="%.6g")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     note = "" if model.b is None else ", shared model with slot intercepts"
+    if variant not in ("base", "slots"):
+        note += f", {variant} features"
     plot_curves(tables["curves"], summary["noise00"], len(users), group, out / "curves", note)
     return {**tables, "summary": summary}
 

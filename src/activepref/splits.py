@@ -1,7 +1,10 @@
-"""Train / dev / test split of the English annotators.
+"""Train / dev / test split of the English annotators (or of another language, for R2).
 
     from activepref.splits import load_splits
     annotators, comparisons = load_splits()
+
+``ACTIVEPREF_LANG=fr uv run ...`` runs any command on the French split instead (R2); its outputs go
+to folders suffixed ``_fr`` (``lang_suffix``).
 
 Two levels, both computed on the fly from the data and ``configs/splits.toml`` (no files to share):
 
@@ -24,6 +27,7 @@ the result does not depend on row order or on which other annotators are in the 
 from __future__ import annotations
 
 import hashlib
+import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +42,8 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "splits.toml"
 GROUPS = ("train", "dev", "test")
 ROLES = ("pool", "test")
 COMPARISON_COLS = ["comparison_id", "conversation_id", "annotator_id", "lang", "country", "n_responses"]
+PRIMARY_LANG = "en"
+LANG_ENV = "ACTIVEPREF_LANG"
 
 
 @dataclass(frozen=True)
@@ -55,8 +61,20 @@ class SplitConfig:
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> SplitConfig:
+    """The split config; ``$ACTIVEPREF_LANG`` overrides its language (R2 reruns the pipeline per
+    language with everything else unchanged)."""
     with open(path, "rb") as f:
-        return SplitConfig(**tomllib.load(f))
+        raw = tomllib.load(f)
+    if lang := os.environ.get(LANG_ENV):
+        raw["lang"] = lang
+    return SplitConfig(**raw)
+
+
+def lang_suffix(lang: str | None = None) -> str:
+    """``""`` for the primary analysis, else ``"_<lang>"``: every output folder of a run (shared model,
+    selection results, LoRA adapter and caches) takes this suffix, so the languages never mix."""
+    lang = lang or load_config().lang
+    return "" if lang == PRIMARY_LANG else f"_{lang}"
 
 
 class Splits(NamedTuple):

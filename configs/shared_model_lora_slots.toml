@@ -1,0 +1,35 @@
+# Shared factor model on Qwen2.5-0.5B-Instruct features (with the LoRA adapter of configs/lora.toml),
+# the `lora_slots` variant: configs/shared_model_slots.toml with another encoder (see src/activepref/shared_model.py).
+# Refit with `uv run fit-shared-model --variant lora_slots`, which writes results/shared_model_lora_slots/.
+
+seed = 0
+
+# Number of factors. Pre-registered grid.
+K = [4, 8, 16]
+
+# Penalty on each train user's ||w_u - w_bar||^2 (A has orthonormal rows), in units of one comparison, with
+# embeddings scaled to unit RMS. Not in the plan: chosen on dev together with K (a deviation to report).
+lam = [3.0, 5.0, 10.0, 20.0, 30.0]
+
+# Penalty grid of the global model (one weight vector over the raw embeddings), same units.
+global_lam = [0.01, 0.03, 0.1, 0.3, 1.0]
+
+# Dev users used for selection: at least this many comparisons in their pool and in their test set.
+dev_min_per_side = 1
+
+# Ridge added to the empirical-Bayes prior covariance, as a share of its average variance.
+prior_eps = 1e-6
+
+# L-BFGS stopping rule (see factor_model._minimize): every gradient vector must have an L2 norm
+# below its tolerance. `tol` is for each user's weights (their own objective, per comparison; float32
+# noise limits how low it can go), `tol_shared` for A, w_bar and the baselines' weights.
+max_iter = 10000
+tol = 1e-3
+tol_shared = 1e-4
+
+# One intercept per slot (the position of a response among the four), shared by every user and not
+# penalized. Every baseline gets the same intercepts.
+slot_intercepts = true
+
+# The features (see src/activepref/lora.py).
+encoder = "lora"

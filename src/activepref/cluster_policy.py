@@ -254,7 +254,12 @@ def best_of_n(
 
 def _setup(variant: str, k: int, seed: int):
     from activepref.shared_model import load_shared_model
+    from activepref.splits import lang_suffix
 
+    if lang_suffix():
+        raise ValueError(
+            "the cluster policy is English only (its prompts are English): unset ACTIVEPREF_LANG"
+        )
     model = load_shared_model(variant=variant)
     prior = model.prior()
     return model, prior, cluster_users(model.W, prior, k, seed)
@@ -275,9 +280,13 @@ def run_check(
     group: str, variant: str = "base", k: int = 2, seed: int = 0, min_per_side: int | None = None
 ) -> None:
     from activepref.choices import held_out_users
+    from activepref.shared_model import encoder_kwargs
 
     model, prior, groups = _setup(variant, k, seed)
-    users = [u.project(model.A, model.b) for u in held_out_users(group, min_per_side=min_per_side)]
+    users = [
+        u.project(model.A, model.b)
+        for u in held_out_users(group, min_per_side=min_per_side, **encoder_kwargs(variant))
+    ]
     per_user = score_users(users, prior, groups)
     table = check_table(per_user)
     out = ROOT / "results" / ("cluster_policy" if variant == "base" else f"cluster_policy_{variant}") / group

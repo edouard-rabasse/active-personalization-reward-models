@@ -14,6 +14,12 @@ There are two variants, each with its own config and its own saved model:
 
 ``load_shared_model(variant="slots")`` and ``uv run fit-shared-model --variant slots`` select it.
 
+The extension with a LoRA reward model adds four variants that are the two above on other features
+(the ``encoder`` key of their config, see ``activepref.lora``): ``lora`` and ``lora_slots`` use the
+hidden states of Qwen2.5-0.5B-Instruct with the LoRA adapter of ``configs/lora.toml``, ``qwen`` and
+``qwen_slots`` those of the frozen Qwen model, the control that separates the change of backbone from
+the fine-tuning. Only the features change: same grids, same selection on dev, same baselines.
+
 ``uv run fit-shared-model`` refits it. For every ``(K, lam)`` of ``configs/shared_model.toml`` it
 fits ``A``, the train weights (and the slot intercepts ``b`` in the ``slots`` variant) on the train
 users only, then scores the fit on the dev users,
@@ -45,7 +51,7 @@ from activepref.choices import Choices, HeldOutUser, held_out_users, load_choice
 from activepref.data import processed_dir
 from activepref.embeddings import embeddings_dir
 from activepref.factor_model import FactorFit, LinearFit, fit_factor_model, fit_linear
-from activepref.splits import Splits, load_splits
+from activepref.splits import Splits, lang_suffix, load_splits
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "configs" / "shared_model.toml"
@@ -55,7 +61,26 @@ CHANCE = 0.25  # the sanity gate: every comparison has four candidates
 VARIANTS = {
     "base": (CONFIG_PATH, MODEL_DIR),
     "slots": (ROOT / "configs" / "shared_model_slots.toml", ROOT / "results" / "shared_model_slots"),
+    **{
+        name: (ROOT / "configs" / f"shared_model_{name}.toml", ROOT / "results" / f"shared_model_{name}")
+        for name in ("lora", "lora_slots", "qwen", "qwen_slots")
+    },
 }
+
+
+def variant_suffix(variant: str) -> str:
+    """Suffix of a variant's output folders: the language (``splits.lang_suffix``), then, for Qwen
+    features, the LoRA config's ``results_suffix`` (another truncation length, for instance)."""
+    from activepref import lora
+
+    encoder = load_config(VARIANTS[variant][0]).encoder
+    return lang_suffix() + ("" if encoder == "e5" else lora.load_config().results_suffix)
+
+
+def model_dir(variant: str = "base") -> Path:
+    """The folder of a variant's saved model, for the current language and LoRA config."""
+    folder = VARIANTS[variant][1]
+    return folder.with_name(folder.name + variant_suffix(variant))
 
 
 @dataclass(frozen=True)
@@ -70,6 +95,7 @@ class ModelConfig:
     tol: float = 1e-3
     tol_shared: float = 1e-4
     slot_intercepts: bool = False  # fit one intercept per slot, shared by everyone (the slots variant)
+    encoder: str = "e5"  # the features: e5, or Qwen hidden states ("qwen", "lora"), see activepref.lora
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> ModelConfig:
@@ -78,21 +104,33 @@ def load_config(path: str | Path = CONFIG_PATH) -> ModelConfig:
     return ModelConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()})
 
 
+def split_sha256(splits: Splits) -> str:
+    """Fingerprint of the realized split: every comparison's group and role."""
+    c = splits.comparisons
+    col = [c[k].astype("string").fillna("") for k in ("comparison_id", "group", "role")]
+    rows = col[0] + "," + col[1] + "," + col[2]
+    return hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+
+
 def _inputs(splits: Splits, cfg: ModelConfig) -> dict:
     """What a fit depends on. A saved model is stale if any of these change.
 
     The split is fingerprinted by its realized assignment (every comparison's group and role), so
     a change to the split code is caught as well as a change to ``configs/splits.toml``.
     """
-    c = splits.comparisons
-    col = [c[k].astype("string").fillna("") for k in ("comparison_id", "group", "role")]
-    rows = col[0] + "," + col[1] + "," + col[2]
-    digest = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+    digest = split_sha256(splits)
     config = json.loads(json.dumps(asdict(cfg)))  # as it reads back from meta.json
     if not cfg.slot_intercepts:
         del config["slot_intercepts"]  # so that models saved before the option existed still match
+    if cfg.encoder == "e5":
+        del config["encoder"]  # likewise
+        embeddings = f"{processed_dir().name}/{embeddings_dir().name}"
+    else:
+        from activepref import lora
+
+        embeddings = lora.embeddings_dir(cfg.encoder).name  # names the weights, hence the adapter
     return {
-        "embeddings": f"{processed_dir().name}/{embeddings_dir().name}",
+        "embeddings": embeddings,
         "split_sha256": digest,
         "config": config,
     }
@@ -171,9 +209,8 @@ def load_shared_model(
     With ``check`` (the default), raises if it was fitted on other embeddings, another split or
     another config than the variant's; this rebuilds the split, which takes a few seconds.
     """
-    config_path, default_dir = VARIANTS[variant]
-    cfg = load_config(config_path)
-    path = Path(default_dir if path is None else path)
+    cfg = load_config(VARIANTS[variant][0])
+    path = Path(model_dir(variant) if path is None else path)
     if not path.exists() and _sibling(path, ".old").exists():  # a save was interrupted mid-swap
         path = _sibling(path, ".old")
     meta = json.loads((path / "meta.json").read_text())
@@ -343,18 +380,25 @@ def check_sanity_gate(table: pd.DataFrame, K: int, lam: float) -> None:
         raise RuntimeError(f"Sanity gate failed: dev accuracy {row['acc_k0']:.3f} / {row['acc_pool']:.3f}.")
 
 
+def encoder_kwargs(cfg_or_variant: ModelConfig | str) -> dict:
+    """``{"encoder": ...}`` for the loaders of ``activepref.choices``, empty for e5 (their default)."""
+    cfg = cfg_or_variant
+    if isinstance(cfg, str):
+        cfg = load_config(VARIANTS[cfg][0])
+    return {} if cfg.encoder == "e5" else {"encoder": cfg.encoder}
+
+
 def fit_and_save(
     out_dir: Path | None = None,
     cfg: ModelConfig | None = None,
     device: str | None = None,
     variant: str = "base",
 ) -> Selection:
-    config_path, default_dir = VARIANTS[variant]
-    cfg = cfg or load_config(config_path)
-    out_dir = default_dir if out_dir is None else out_dir
+    cfg = cfg or load_config(VARIANTS[variant][0])
+    out_dir = model_dir(variant) if out_dir is None else out_dir
     splits = load_splits()
-    train = load_choices("train", splits=splits)
-    dev_users = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits)
+    train = load_choices("train", splits=splits, **encoder_kwargs(cfg))
+    dev_users = held_out_users("dev", min_per_side=cfg.dev_min_per_side, splits=splits, **encoder_kwargs(cfg))
     print(
         f"{len(train)} train comparisons from {len(set(train.annotator_id))} users; {len(dev_users)} dev users"
     )
